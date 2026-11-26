@@ -5,25 +5,48 @@ import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
 
+const githubHost = 'github.com';
+
+function github(args, options) {
+  const result = spawnSync('gh', args, options);
+  if (result.error?.code === 'ENOENT') {
+    throw new Error('Install GitHub CLI from https://cli.github.com/, then run vps-launchpad login.');
+  }
+  if (result.error) throw new Error('GitHub CLI could not complete the request: ' + result.error.message);
+  return result;
+}
+
+function connectGitHub() {
+  const status = github(['auth', 'status', '--hostname', githubHost], {
+    stdio: 'ignore',
+    timeout: 30_000
+  });
+  if (status.status === 0) return;
+
+  if (!stdin.isTTY) throw new Error('Run vps-launchpad login from an interactive terminal.');
+  console.log('Follow the GitHub CLI prompts to sign in through your browser.');
+  const login = github(['auth', 'login', '--hostname', githubHost, '--web', '--git-protocol', 'https', '--skip-ssh-key'], {
+    stdio: 'inherit'
+  });
+  if (login.status !== 0) throw new Error('GitHub login did not complete. Run vps-launchpad login to retry.');
+}
+
 function githubList(endpoint, filter) {
-  const result = spawnSync('gh', ['api', '--paginate', endpoint, '--jq', filter], {
+  const result = github(['api', '--hostname', githubHost, '--paginate', endpoint, '--jq', filter], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 8 * 1024 * 1024,
     timeout: 30_000
   });
-  if (result.error?.code === 'ENOENT') {
-    throw new Error('Install GitHub CLI (gh), then run gh auth login.');
-  }
-  if (result.error) throw new Error('GitHub CLI could not complete the request.');
   if (result.status !== 0) {
-    throw new Error('GitHub request failed. Check gh auth status and confirm access to the repository.');
+    throw new Error('GitHub request failed. Run vps-launchpad login and confirm access to the repository.');
   }
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
 async function wizard() {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
+  connectGitHub();
   const prompt = createInterface({ input: stdin, output: stdout });
   prompt.once('SIGINT', () => {
     console.error('\nPreview canceled.');
@@ -190,11 +213,14 @@ function showPlan(plan, showFiles) {
 }
 
 try {
-  if (args.some(arg => !['--help', '--demo', '--show-files'].includes(arg))) {
+  if (args.length === 1 && args[0] === 'login') {
+    connectGitHub();
+    console.log('GitHub connected. Run vps-launchpad to choose a repository.');
+  } else if (args.some(arg => !['--help', '--demo', '--show-files'].includes(arg))) {
     throw new Error('Unknown option. Run with --help for usage.');
-  }
-  if (args.includes('--help')) {
-    console.log('Usage: node launchpad.mjs [--demo] [--show-files]\n\n' +
+  } else if (args.includes('--help')) {
+    console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
+      '       vps-launchpad login\n\n' +
       '  --demo        Use a sample Node.js repo and two environments.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.');
   } else {

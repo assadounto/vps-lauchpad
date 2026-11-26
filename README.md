@@ -2,28 +2,32 @@
 
 Plan how a Node.js API will run on an Ubuntu VPS. Pick an existing GitHub repository and map its branches to production and, optionally, development. The preview shows Docker Compose services, Caddy routes, and the CI/CD steps for each environment.
 
-## Run the demo
+## Install and connect GitHub
 
-With Node.js 22 or newer, run these commands:
+Install Node.js 22 or newer and [GitHub CLI](https://cli.github.com/). From your local clone, update and install the command:
 
 ```sh
-git clone https://github.com/assadounto/vps-lauchpad.git
-cd vps-lauchpad
-node launchpad.mjs --demo --show-files
+git pull --ff-only
+npm install -g .
+vps-launchpad login
+vps-launchpad --show-files
 ```
 
-The demo uses `main` for production and `dev` for development. Both environments get separate API, PostgreSQL, and Redis services, with distinct Compose projects, volumes, domains, and host ports.
+For a fresh copy, run `git clone https://github.com/assadounto/vps-lauchpad.git` and `cd vps-lauchpad` first. If you prefer to run directly from the clone, use `node launchpad.mjs login` and `node launchpad.mjs --show-files`.
+
+The login command reuses your existing GitHub CLI connection or opens GitHub's browser authorization flow. The wizard also starts login when needed.
 
 ## Preview one of your repositories
 
-Install GitHub CLI and authorize it, then start the wizard:
+The wizard reads repositories and branches using your existing `gh` login. Select the repository, enter the VPS address and app port, then choose a branch, domain, host port, and services for each environment. Omit `--show-files` to see the summary alone.
+
+## Run the demo
 
 ```sh
-gh auth login
-node launchpad.mjs --show-files
+vps-launchpad --demo --show-files
 ```
 
-The wizard reads repositories and branches using your existing `gh` login. Select the repository, enter the VPS address and app port, then choose a branch, domain, host port, and services for each environment. Omit `--show-files` to see the summary alone.
+The demo runs without GitHub login. It maps `main` to production and `dev` to development, with separate services, volumes, domains, and host ports.
 
 ## What the preview assumes
 

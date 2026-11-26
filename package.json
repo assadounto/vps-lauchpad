@@ -1,0 +1,15 @@
+{
+  "name": "vps-launchpad",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Guided VPS deployment preview for Node.js apps",
+  "bin": {
+    "vps-launchpad": "./launchpad.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "launchpad.mjs"
+  ]
+}
