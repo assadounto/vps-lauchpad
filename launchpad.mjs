@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { stdin, stdout } from 'node:process';
+import { createInterface } from 'node:readline/promises';
+
+const args = process.argv.slice(2);
+
+function githubList(endpoint, filter) {
+  const result = spawnSync('gh', ['api', '--paginate', endpoint, '--jq', filter], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 8 * 1024 * 1024,
+    timeout: 30_000
+  });
+  if (result.error?.code === 'ENOENT') {
+    throw new Error('Install GitHub CLI (gh), then run gh auth login.');
+  }
+  if (result.error) throw new Error('GitHub CLI could not complete the request.');
+  if (result.status !== 0) {
+    throw new Error('GitHub request failed. Check gh auth status and confirm access to the repository.');
+  }
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+async function wizard() {
+  if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
+  const prompt = createInterface({ input: stdin, output: stdout });
+  prompt.once('SIGINT', () => {
+    console.error('\nPreview canceled.');
+    process.exit(130);
+  });
+
+  async function ask(label, fallback, validate) {
+    for (;;) {
+      const response = (await prompt.question(label + (fallback ? ' [' + fallback + ']' : '') + ': ')).trim();
+      const value = response || fallback;
+      if (validate(value)) return value;
+      console.log('Enter a valid value for ' + label.toLowerCase() + '.');
+    }
+  }
+
+  async function pick(label, choices, preferred) {
+    if (choices.length === 0) throw new Error('No choices available for ' + label.toLowerCase() + '.');
+    choices.forEach((choice, index) => console.log('  ' + (index + 1) + '. ' + choice));
+    const index = choices.indexOf(preferred);
+    const number = await ask(label, String(index < 0 ? 1 : index + 1), value =>
+      /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= choices.length
+    );
+    return choices[Number(number) - 1];
+  }
+
+  const yes = async (label, fallback = 'y') =>
+    (await ask(label + ' (y/n)', fallback, value => /^[yn]$/i.test(value))).toLowerCase() === 'y';
+  const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+  try {
+    const repos = githubList('user/repos?per_page=100&sort=updated', '.[].full_name');
+    const repository = await pick('GitHub repository', repos);
+    const branches = githubList('repos/' + repository + '/branches?per_page=100', '.[].name');
+    const vps = await ask('VPS host or IP for this preview', '', value =>
+      /^[a-z0-9][a-z0-9.-]*$/i.test(value) || /^[0-9a-f]*:[0-9a-f:]+$/i.test(value)
+    );
+    const slug = repository.split('/')[1].toLowerCase().replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
+    const app = await ask('App name', slug || 'node-api', value => /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(value));
+    const appPort = Number(await ask('Port inside the Node container', '3000', value =>
+      /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535
+    ));
+
+    async function environment(name, candidates, preferred, previous) {
+      console.log('\n' + name.toUpperCase());
+      const branch = await pick('Branch', candidates, preferred);
+      const domain = (await ask('Domain', '', value =>
+        domainPattern.test(value) && value.toLowerCase() !== previous?.domain
+      )).toLowerCase();
+      const hostPort = Number(await ask('Local VPS port for Caddy', name === 'production' ? '13000' : '13001', value =>
+        /^\d+$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535 && Number(value) !== previous?.hostPort
+      ));
+      const postgres = await yes('Include PostgreSQL');
+      const redis = await yes('Include Redis');
+      const prisma = postgres && await yes('Run Prisma migrations during deployment', 'n');
+      return { name, branch, domain, hostPort, postgres, redis, prisma };
+    }
+
+    const production = await environment('production', branches, 'main');
+    const environments = [production];
+    if (branches.length > 1 && await yes('Add a development environment')) {
+      environments.push(await environment('development', branches.filter(branch => branch !== production.branch), 'dev', production));
+    }
+    return { repository, vps, app, appPort, environments };
+  } finally {
+    prompt.close();
+  }
+}
+
+const demo = {
+  repository: 'example/node-api',
+  vps: '203.0.113.10',
+  app: 'node-api',
+  appPort: 3000,
+  environments: [
+    { name: 'production', branch: 'main', domain: 'api.example.com', hostPort: 13000, postgres: true, redis: true, prisma: true },
+    { name: 'development', branch: 'dev', domain: 'dev-api.example.com', hostPort: 13001, postgres: true, redis: true, prisma: true }
+  ]
+};
+
+function compose(plan, env) {
+  const lines = [
+    'name: ' + plan.app + '-' + env.name,
+    'services:',
+    '  app:',
+    '    image: "${APP_IMAGE:?Set APP_IMAGE to the release image}"',
+    '    restart: unless-stopped',
+    '    env_file: app.env',
+    '    ports:',
+    '      - "127.0.0.1:' + env.hostPort + ':' + plan.appPort + '"'
+  ];
+  if (env.postgres || env.redis) {
+    lines.push('    depends_on:');
+    if (env.postgres) lines.push('      db:', '        condition: service_healthy');
+    if (env.redis) lines.push('      redis:', '        condition: service_healthy');
+  }
+  if (env.postgres) {
+    lines.push(
+      '  db:',
+      '    image: postgres:16',
+      '    restart: unless-stopped',
+      '    env_file: db.env',
+      '    volumes:',
+      '      - pgdata:/var/lib/postgresql/data',
+      '    healthcheck:',
+      '      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]',
+      '      interval: 5s',
+      '      timeout: 3s',
+      '      retries: 12'
+    );
+  }
+  if (env.redis) {
+    lines.push(
+      '  redis:',
+      '    image: redis:7',
+      '    restart: unless-stopped',
+      '    command: ["redis-server", "--appendonly", "yes"]',
+      '    volumes:',
+      '      - redisdata:/data',
+      '    healthcheck:',
+      '      test: ["CMD", "redis-cli", "ping"]',
+      '      interval: 5s',
+      '      timeout: 3s',
+      '      retries: 12'
+    );
+  }
+  if (env.postgres || env.redis) {
+    lines.push('volumes:');
+    if (env.postgres) lines.push('  pgdata:');
+    if (env.redis) lines.push('  redisdata:');
+  }
+  return lines.join('\n');
+}
+
+function showPlan(plan, showFiles) {
+  console.log('\nVPS Launchpad | Deployment preview');
+  console.log('Repository: ' + plan.repository);
+  console.log('VPS: ' + plan.vps);
+  console.log('Target: Ubuntu VPS with Docker Compose and host Caddy');
+  for (const env of plan.environments) {
+    const directory = '/opt/apps/' + plan.app + '/' + env.name;
+    const services = ['Node.js', ...(env.postgres ? ['PostgreSQL'] : []), ...(env.redis ? ['Redis'] : [])];
+    console.log('\n' + env.branch + ' → ' + env.name + ' → https://' + env.domain);
+    console.log('  Services: ' + services.join(', '));
+    console.log('  Directory: ' + directory);
+    console.log('  Compose project: ' + plan.app + '-' + env.name);
+    console.log('  Caddy upstream: 127.0.0.1:' + env.hostPort);
+    console.log('  GitHub Actions environment: ' + env.name + ' (planned)');
+    if (env.prisma) console.log('  Release step: run prisma migrate deploy from the release image after PostgreSQL is healthy.');
+    if (showFiles) {
+      const appEnv = ['NODE_ENV=production', 'PORT=' + plan.appPort];
+      if (env.postgres) appEnv.push('DATABASE_URL=postgresql://app:REPLACE_WITH_URL_ENCODED_PASSWORD@db:5432/app');
+      if (env.redis) appEnv.push('REDIS_URL=redis://redis:6379');
+      console.log('\n--- ' + directory + '/compose.yml ---\n' + compose(plan, env));
+      console.log('\n--- ' + directory + '/app.env.example ---\n' + appEnv.join('\n'));
+      if (env.postgres) {
+        console.log('\n--- ' + directory + '/db.env.example ---\nPOSTGRES_USER=app\nPOSTGRES_DB=app\nPOSTGRES_PASSWORD=REPLACE_WITH_PASSWORD');
+      }
+      console.log('\n--- Caddy site fragment ---\n' + env.domain + ' {\n  reverse_proxy 127.0.0.1:' + env.hostPort + '\n}');
+    }
+  }
+  console.log('\nPlanned CI/CD: mapped branch push → build release image → deploy over SSH → check HTTPS health.');
+  console.log('Server setup, workflow installation, and credential upload are pending implementation.');
+}
+
+try {
+  if (args.some(arg => !['--help', '--demo', '--show-files'].includes(arg))) {
+    throw new Error('Unknown option. Run with --help for usage.');
+  }
+  if (args.includes('--help')) {
+    console.log('Usage: node launchpad.mjs [--demo] [--show-files]\n\n' +
+      '  --demo        Use a sample Node.js repo and two environments.\n' +
+      '  --show-files  Print Docker Compose, env examples, and Caddy fragments.');
+  } else {
+    showPlan(args.includes('--demo') ? demo : await wizard(), args.includes('--show-files'));
+  }
+} catch (error) {
+  console.error('VPS Launchpad: ' + error.message);
+  process.exitCode = 1;
+}
