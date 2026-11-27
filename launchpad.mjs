@@ -176,8 +176,8 @@ async function wizard(mode, showFiles) {
         console.log('Container port    ' + plan.appPort);
         console.log('VPS port          ' + env.hostPort);
         console.log('Compose project   ' + plan.app + '-' + env.name);
-        console.log('PostgreSQL        ' + (env.postgres ? 'Planned only' : 'Not configured'));
-        console.log('Redis             ' + (env.redis ? 'Planned only' : 'Not configured'));
+        console.log('PostgreSQL        ' + (env.postgres ? 'Enabled in plan' : 'Not configured'));
+        console.log('Redis             ' + (env.redis ? 'Enabled in plan' : 'Not configured'));
         const release = project.releases?.[env.name];
         if (release?.commit) console.log('Last saved commit ' + release.commit);
         section('Live VPS status');
@@ -318,7 +318,7 @@ async function wizard(mode, showFiles) {
           const choices = [
             'Branch · ' + env.branch,
             'Push-to-deploy · ' + (installed ? 'installed' : env.actions ? 'requested' : 'off'),
-            'Services · PostgreSQL ' + (env.postgres ? 'planned' : 'off') + ' · Redis ' + (env.redis ? 'planned' : 'off'),
+            'Services · PostgreSQL ' + (env.postgres ? 'enabled' : 'off') + ' · Redis ' + (env.redis ? 'enabled' : 'off'),
             'Back'
           ];
           const action = choices.indexOf(await pick('Change', choices, 'Back'));
@@ -362,15 +362,15 @@ async function wizard(mode, showFiles) {
               console.log('  Saved. GitHub Actions setup will run after a successful deployment.');
             }
           } else {
-            const postgres = await yes('Include PostgreSQL in preview', env.postgres ? 'y' : 'n',
-              'Service provisioning is pending. Keep this off to deploy a standalone app.');
-            const redis = await yes('Include Redis in preview', env.redis ? 'y' : 'n');
-            const prisma = postgres && await yes('Plan Prisma migrations', env.prisma ? 'y' : 'n');
+            const postgres = await yes('Provision PostgreSQL', env.postgres ? 'y' : 'n',
+              'Launchpad generates DATABASE_URL and keeps a persistent database volume.');
+            const redis = await yes('Provision Redis', env.redis ? 'y' : 'n');
+            const prisma = postgres && await yes('Run Prisma migrations on deploy', env.prisma ? 'y' : 'n');
             saveSetting(env, 'postgres', postgres);
             saveSetting(env, 'redis', redis);
             saveSetting(env, 'prisma', prisma);
             save();
-            console.log('  Service options saved. No database or Redis container was started.');
+            console.log('  Service options saved. They take effect on the next deployment.');
           }
         }
       }
@@ -451,9 +451,9 @@ async function wizard(mode, showFiles) {
             hint: 'Caddy connects to this port on the VPS. Each app and environment needs its own free port.',
             error: 'Enter an unused port from 1024 to 65535' + (other ? ', different from production port ' + other.hostPort : '') + '.'
           });
-        const postgres = await flag(name + '.postgres', 'Include PostgreSQL in preview', 'n', 'Choose No for a standalone API. Database provisioning is not part of deploy yet.');
-        const redis = await flag(name + '.redis', 'Include Redis in preview', 'n', 'Choose No unless you need Redis in the configuration preview.');
-        const prisma = postgres && await flag(name + '.prisma', 'Plan Prisma migrations', 'n', 'Choose Yes only if your app uses Prisma. This records a release step in the preview.');
+        const postgres = await flag(name + '.postgres', 'Provision PostgreSQL', 'n', 'Choose Yes to create a private database and generate DATABASE_URL.');
+        const redis = await flag(name + '.redis', 'Provision Redis', 'n', 'Choose Yes to create a private Redis service and generate REDIS_URL.');
+        const prisma = postgres && await flag(name + '.prisma', 'Run Prisma migrations on deploy', 'n', 'Choose Yes if your release image includes Prisma CLI and migration files.');
         const actions = mode !== 'preview' && await flag(name + '.actions', 'Enable GitHub Actions for this environment', 'n',
           'After this environment is live, Launchpad can add a workflow and a dedicated key. Future pushes to this branch will deploy it.');
         return { name, branch, domain, hostPort, postgres, redis, prisma, actions };
@@ -527,11 +527,12 @@ async function wizard(mode, showFiles) {
     section('Deploy target', 'Only the environment you select will be deployed.');
     const selected = await pick('Environment', labels, labels[1]);
     const env = plan.environments[labels.indexOf(selected)];
-    if (env.postgres || env.redis) {
-      throw new Error('Deployment supports standalone Node apps. Edit this environment in setup to remove PostgreSQL and Redis.');
-    }
     console.log('Deploy ' + plan.repository + ' (' + env.branch + ') to '
       + plan.vps + ' at https://' + env.domain + '.');
+    if (env.postgres || env.redis) {
+      console.log('  Managed services: ' + [env.postgres && 'PostgreSQL', env.redis && 'Redis'].filter(Boolean).join(', '));
+    }
+    if (env.prisma) console.log('  Runs Prisma migrations before updating the app. App rollback does not undo database migrations.');
     if (!(await yes('Deploy this environment now', 'n',
       'Launchpad registers a deploy key if needed, then checks Docker and Caddy and installs missing packages on supported servers.'))) {
       console.log('Deployment canceled. Project is saved.');
@@ -678,7 +679,7 @@ function showPlan(plan, showFiles) {
     if (showFiles) {
       const appEnv = ['NODE_ENV=production', 'PORT=' + plan.appPort];
       if (env.postgres) appEnv.push('DATABASE_URL=postgresql://app:REPLACE_WITH_URL_ENCODED_PASSWORD@db:5432/app');
-      if (env.redis) appEnv.push('REDIS_URL=redis://redis:6379');
+      if (env.redis) appEnv.push('REDIS_URL=redis://:REPLACE_WITH_PASSWORD@redis:6379/0');
       console.log('\n--- ' + directory + '/compose.yml ---\n' + compose(plan, env));
       console.log('\n--- ' + directory + '/app.env.example ---\n' + appEnv.join('\n'));
       if (env.postgres) {

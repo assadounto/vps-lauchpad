@@ -43,6 +43,16 @@ if [[ $operation == info ]]; then
       echo 'Containers        None'
     else
       printf 'Containers\n%s\n' "$containers"
+      volumes=$(docker volume ls --filter "label=com.docker.compose.project=$project" --format '{{.Name}}')
+      [[ -z $volumes ]] || printf 'Persistent volumes\n%s\n' "$volumes"
+    fi
+    if [[ -f $directory/compose.yml ]]; then
+      if grep -Fxq '  db:' "$directory/compose.yml"; then
+        printf 'Managed variable   DATABASE_URL (hidden) · credentials: %s/postgres.env\n' "$directory"
+      fi
+      if grep -Fxq '  redis:' "$directory/compose.yml"; then
+        printf 'Managed variable   REDIS_URL (hidden) · credentials: %s/redis.env\n' "$directory"
+      fi
     fi
   else
     echo 'Containers        Docker status unavailable'

@@ -66,7 +66,7 @@ Launchpad reuses a compatible host Caddy service, or a detected Caddy container 
 
 Host Caddy imports routes from `/etc/caddy/launchpad/`. For Docker Caddy, each managed route lives under `/etc/vps-launchpad/caddy/`, and Launchpad keeps a marked section in the bind-mounted Caddyfile in sync with those files. Launchpad preserves the rest of the Caddyfile, validates configuration before reloading, and checks public HTTPS from your computer.
 
-Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Database provisioning is pending.
+Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. 
 
 ## What the preview assumes
 
@@ -115,4 +115,14 @@ Workflow setup failures leave the live release in place. Open the saved project 
 
 ### Edit a saved project
 
-Open `vps-launchpad setup`, choose your saved project, and pick Production or Development. You can change the branch, enable push-to-deploy, or update PostgreSQL, Redis, and Prisma preview settings without answering the original setup questions again. If push-to-deploy is already installed, manage that workflow in GitHub. Service selections are saved for the preview. Automatic database and Redis provisioning is pending.
+Open `vps-launchpad setup`, choose your saved project, and pick Production or Development. You can change the branch, enable push-to-deploy, or update PostgreSQL, Redis, and Prisma preview settings without answering the original setup questions again. If push-to-deploy is already installed, manage that workflow in GitHub. Service selections are saved for the selected environment. The choices take effect on the next deploy.
+
+## PostgreSQL, Redis and Prisma
+
+Open `vps-launchpad setup`, select a project and environment, then choose **Services**. Enable PostgreSQL for an isolated PostgreSQL 16 instance, or Redis for an authenticated Redis 7 instance. The next deploy starts each selected service with a persistent Docker volume. No database or Redis port is published on the VPS.
+
+Launchpad creates credentials on the VPS and injects `DATABASE_URL` and `REDIS_URL` into the new app release. The credentials are reused for subsequent deployments and are separate for each environment. If an app already uses an external URL configured in `app.env`, Launchpad stops and asks you to choose between the external service and the built-in one. Enabling a service does not copy data from an external server. Turning a service off stops its container on the next deploy and keeps its data volume.
+
+Enable Prisma migrations only if your release image includes a working `./node_modules/.bin/prisma` CLI, its schema/configuration and migration files. Launchpad runs `prisma migrate deploy` after the services are healthy and before starting the new app. Restoring the previous app release does not undo database migrations. Use migrations compatible with the previous release when deploying to a live environment.
+
+Managed service URLs require Docker Compose 2.30 or newer. If GitHub Actions is already installed, deploy once from the CLI after editing services so the server helper reflects the new settings. Preserve the VPS credential files alongside your database backups.

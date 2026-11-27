@@ -43,7 +43,9 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicK
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
   const settings = [plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository].map(quote).join(' ');
-  const version = digest([remoteScript, manageScript, settings, 'management-v1'].join('\n'));
+  const serviceFlags = [env.postgres, env.redis, env.postgres && env.prisma]
+    .map(enabled => enabled ? '1' : '0').join(' ');
+  const version = digest([remoteScript, manageScript, settings, serviceFlags, 'management-v1'].join('\n'));
   const args = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-i', identity,
     ...sshArgs(plan.vps, ssh.port, user), project];
 
@@ -69,7 +71,7 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicK
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
       + 'read -r tls_email\n'
       + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'
-      + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email"\n';
+      + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email" ' + serviceFlags + '\n';
     const command = (ssh.user === 'root' ? '' : 'sudo -- ') + 'bash -c '
       + [enrollScript, 'launchpad-enroll', project, publicKey, helper, ciPublicKey ?? ''].map(quote).join(' ');
     const result = spawnSync('ssh', ['-tt', ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });

@@ -1,6 +1,6 @@
 {
   "name": "vps-launchpad",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "private": true,
   "description": "Guided VPS deployment preview for Node.js apps",
   "bin": {
@@ -19,6 +19,7 @@
     "deploy-ssh.mjs",
     "enroll-remote.sh",
     "manage-remote.sh",
-    "actions.mjs"
+    "actions.mjs",
+    "deploy-services.sh"
   ]
 }

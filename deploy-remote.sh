@@ -9,6 +9,9 @@ app_port=$5
 repository=$6
 commit=$7
 tls_email=${8:-}
+postgres=${9:-0}
+redis=${10:-0}
+prisma=${11:-0}
 project="$app-$environment"
 directory="/opt/apps/$app/$environment"
 active="$directory/compose.yml"
@@ -19,7 +22,8 @@ if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
       ! $domain =~ ^[a-z0-9][a-z0-9.-]+$ ||
       ! $host_port =~ ^[0-9]{1,5}$ || ! $app_port =~ ^[0-9]{1,5}$ ||
       ! $repository =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ||
-      ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+      ! $commit =~ ^[0-9a-f]{40}$ ||
+      ! $postgres =~ ^[01]$ || ! $redis =~ ^[01]$ || ! $prisma =~ ^[01]$ ]]; then
   echo "Invalid deployment settings." >&2
   exit 1
 fi
@@ -36,6 +40,7 @@ image="$project:$commit-${work##*.}"
 transaction=0
 
 # __LAUNCHPAD_SERVER_HELPERS__
+# __LAUNCHPAD_SERVICE_HELPERS__
 
 compose() {
   local compose_file=$1
@@ -55,9 +60,9 @@ rollback() {
   if [[ -f $pending/previous.yml ]]; then
     cp -- "$pending/previous.yml" "$directory/compose.restore" &&
       mv -f -- "$directory/compose.restore" "$active" &&
-      compose "$active" up -d || return 1
+      compose "$active" up -d --remove-orphans || return 1
   elif [[ -f $active ]]; then
-    compose "$active" down && rm -f -- "$active" || return 1
+    compose "$active" down --remove-orphans && rm -f -- "$active" || return 1
   fi
   if [[ -f $pending/previous.caddy ]]; then
     cp -- "$pending/previous.caddy" "$site" || return 1
@@ -171,35 +176,42 @@ services:
     ports:
       - "127.0.0.1:$host_port:$app_port"
 COMPOSE
-release_env=''
-if [[ -e $directory/app.env || -L $directory/app.env ]]; then
-  [[ -f $directory/app.env && ! -L $directory/app.env ]] || { echo "Expected a regular app.env file." >&2; exit 1; }
-  if [[ -s $directory/app.env ]]; then
-    release_env=$(mktemp "$directory/.app-release.XXXXXX.env")
-    install -m 0600 -- "$directory/app.env" "$release_env"
-    cat >> "$work/compose.yml" <<COMPOSE
+stage_app_env
+if [[ -n $release_env ]]; then
+  cat >> "$work/compose.yml" <<COMPOSE
     env_file:
       - path: "$release_env"
         format: raw
 COMPOSE
-    if ! compose "$work/compose.yml" config --quiet >/dev/null 2>&1; then
-      rm -f -- "$release_env"
-      echo "Docker Compose could not load app.env in raw format. Use Docker Compose 2.30 or newer." >&2
-      exit 1
-    fi
-  fi
+fi
+if (( postgres || redis )); then
+  printf '    depends_on:\n' >> "$work/compose.yml"
+  if (( postgres )); then printf '      db:\n        condition: service_healthy\n' >> "$work/compose.yml"; fi
+  if (( redis )); then printf '      redis:\n        condition: service_healthy\n' >> "$work/compose.yml"; fi
 fi
 if [[ -n $proxy_network ]]; then
   cat >> "$work/compose.yml" <<COMPOSE
     networks:
+      default: {}
       proxy:
         aliases:
           - $project
+COMPOSE
+fi
+append_services >> "$work/compose.yml"
+if [[ -n $proxy_network ]]; then
+  cat >> "$work/compose.yml" <<COMPOSE
 networks:
   proxy:
     external: true
     name: "$proxy_network"
 COMPOSE
+fi
+append_volumes >> "$work/compose.yml"
+if ! compose "$work/compose.yml" config --quiet >/dev/null 2>&1; then
+  if [[ -n $release_env ]]; then rm -f -- "$release_env"; fi
+  echo "Docker Compose rejected the generated configuration. App variables and managed services require Compose 2.30 or newer." >&2
+  exit 1
 fi
 
 transaction=1
@@ -210,7 +222,8 @@ mv -T -- "$staging" "$pending"
 install -m 0644 "$work/compose.yml" "$directory/compose.next"
 mv -f -- "$directory/compose.next" "$active"
 
-compose "$active" up -d
+start_services
+compose "$active" up -d --remove-orphans
 healthy=0
 for ((attempt=1; attempt<=15; attempt++)); do
   if curl --fail --silent --max-time 3 "http://127.0.0.1:$host_port/health" >/dev/null; then

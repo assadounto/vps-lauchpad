@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { prepareSsh, savedSshArgs } from './deploy-ssh.mjs';
 
 const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8')
-  .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'));
+  .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'))
+  .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
 
 const manageScript = readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8');
 

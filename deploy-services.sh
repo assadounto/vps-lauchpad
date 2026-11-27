@@ -1,0 +1,113 @@
+# Service credentials live on the VPS and are never printed or sent back to the CLI.
+ensure_service_credentials() {
+  local file=$1 volume=$2 variable=$3 password staging
+  if [[ -e $file || -L $file ]]; then
+    if [[ ! -f $file || -L $file ]] || ! grep -Eq "^$variable=[0-9a-f]{64}$" "$file"; then
+      echo "Expected Launchpad-managed credentials in $file." >&2
+      return 1
+    fi
+    return
+  fi
+  if docker volume inspect "$volume" >/dev/null 2>&1; then
+    echo "The existing volume $volume has no saved credentials. Restore $file from backup before deploying." >&2
+    return 1
+  fi
+  password=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+  [[ $password =~ ^[0-9a-f]{64}$ ]] || return 1
+  staging=$(mktemp "$directory/.credentials.XXXXXX")
+  if [[ $variable == POSTGRES_PASSWORD ]]; then
+    printf 'POSTGRES_DB=app\nPOSTGRES_USER=app\n'
+  fi > "$staging"
+  printf '%s=%s\n' "$variable" "$password" >> "$staging"
+  mv -fT -- "$staging" "$file"
+}
+
+stage_app_env() {
+  local file="$directory/app.env" password
+  release_env=''
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; return 1; }
+  fi
+  if [[ -s $file ]]; then
+    if (( postgres )) && grep -q '^DATABASE_URL=' "$file"; then
+      echo "DATABASE_URL already exists in app.env. Remove it with vps-launchpad env to use built-in PostgreSQL, or leave PostgreSQL off to keep your external database." >&2
+      return 1
+    fi
+    if (( redis )) && grep -q '^REDIS_URL=' "$file"; then
+      echo "REDIS_URL already exists in app.env. Remove it with vps-launchpad env to use built-in Redis, or leave Redis off to keep your external Redis." >&2
+      return 1
+    fi
+  fi
+  if [[ -s $file ]] || (( postgres || redis )); then
+    release_env=$(mktemp "$directory/.app-release.XXXXXX.env")
+    if [[ -s $file ]]; then cat -- "$file" > "$release_env"; fi
+    if (( postgres )); then
+      ensure_service_credentials "$directory/postgres.env" "${project}_pgdata" POSTGRES_PASSWORD
+      password=$(sed -n 's/^POSTGRES_PASSWORD=//p' "$directory/postgres.env")
+      printf 'DATABASE_URL=postgresql://app:%s@db:5432/app\n' "$password" >> "$release_env"
+    fi
+    if (( redis )); then
+      ensure_service_credentials "$directory/redis.env" "${project}_redisdata" REDISCLI_AUTH
+      password=$(sed -n 's/^REDISCLI_AUTH=//p' "$directory/redis.env")
+      printf 'REDIS_URL=redis://:%s@redis:6379/0\n' "$password" >> "$release_env"
+    fi
+  fi
+}
+
+append_services() {
+  if (( postgres )); then
+    cat <<COMPOSE
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    env_file: "$directory/postgres.env"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+COMPOSE
+  fi
+  if (( redis )); then
+    cat <<COMPOSE
+  redis:
+    image: redis:7-bookworm
+    restart: unless-stopped
+    env_file: "$directory/redis.env"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+COMPOSE
+    cat <<'COMPOSE'
+    command: ["/bin/sh", "-ec", "exec redis-server --appendonly yes --requirepass \"$$REDISCLI_AUTH\""]
+COMPOSE
+  fi
+}
+
+append_volumes() {
+  if (( postgres || redis )); then
+    printf 'volumes:\n'
+    if (( postgres )); then printf '  pgdata:\n'; fi
+    if (( redis )); then printf '  redisdata:\n'; fi
+  fi
+}
+
+start_services() {
+  local -a services=()
+  if (( postgres )); then services+=(db); fi
+  if (( redis )); then services+=(redis); fi
+  if (( ${#services[@]} )); then
+    echo "Starting managed services and waiting for health checks: ${services[*]}."
+    compose "$active" up -d --wait --wait-timeout 120 "${services[@]}" || return 1
+  fi
+  if (( prisma )); then
+    echo "Applying Prisma migrations with the release image."
+    compose "$active" run --no-deps --rm --entrypoint ./node_modules/.bin/prisma app migrate deploy || return 1
+  fi
+}
