@@ -12,10 +12,6 @@ project="$app-$environment"
 directory="/opt/apps/$app/$environment"
 active="$directory/compose.yml"
 pending="$directory/.pending"
-site_dir=/etc/caddy/launchpad
-site="$site_dir/$project.caddy"
-config=/etc/caddy/Caddyfile
-import='import /etc/caddy/launchpad/*.caddy'
 
 if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
       ! $environment =~ ^(production|development)$ ||
@@ -27,12 +23,9 @@ if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
   exit 1
 fi
 
-for command in docker caddy curl flock ss systemctl; do
-  command -v "$command" >/dev/null || { echo "Required command missing: $command" >&2; exit 1; }
+for prerequisite in flock ss systemctl; do
+  command -v "$prerequisite" >/dev/null || { echo "Required system command missing: $prerequisite" >&2; exit 1; }
 done
-docker compose version >/dev/null
-docker info >/dev/null
-systemctl is-active --quiet caddy || { echo "Start the host Caddy service first." >&2; exit 1; }
 
 exec 9>/run/lock/vps-launchpad.lock
 flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it finishes." >&2; exit 1; }
@@ -40,6 +33,8 @@ flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it fi
 work=$(mktemp -d)
 image="$project:$commit-${work##*.}"
 transaction=0
+
+# __LAUNCHPAD_SERVER_HELPERS__
 
 compose() {
   docker compose --project-name "$project" -f "$1" "\${@:2}"
@@ -66,7 +61,7 @@ rollback() {
   elif [[ -f $site ]]; then
     rm -f -- "$site" || return 1
   fi
-  caddy validate --config "$config" --adapter caddyfile && systemctl reload caddy || return 1
+  write_proxy_config || return 1
   clear_pending || return 1
 }
 
@@ -81,6 +76,10 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+echo "Checking VPS software and HTTPS routing."
+prepare_docker
+prepare_caddy
 
 install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
 printf '%s\n' "$repository" "$domain" "$host_port" > "$work/owner"
@@ -107,7 +106,13 @@ else
   mv -T -- "$owner_staging" "$directory"
 fi
 
-if [[ -d $pending ]]; then rollback; fi
+if [[ -d $pending ]]; then
+  if [[ -f $pending/proxy ]] && [[ $(cat "$pending/proxy") != "$config" ]]; then
+    echo "The VPS proxy changed since the unfinished deployment. Restore the original proxy configuration before retrying." >&2
+    exit 1
+  fi
+  rollback
+fi
 if [[ ! -f $active && -n $(ss -H -ltn "sport = :$host_port") ]]; then
   echo "VPS port $host_port is already in use." >&2
   exit 1
@@ -142,6 +147,7 @@ fi
 
 
 mkdir -- "$work/transaction"
+printf '%s\n' "$config" > "$work/transaction/proxy"
 if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
 if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
 cat > "$work/compose.yml" <<COMPOSE
@@ -155,6 +161,18 @@ services:
     ports:
       - "127.0.0.1:$host_port:$app_port"
 COMPOSE
+if [[ -n $proxy_network ]]; then
+  cat >> "$work/compose.yml" <<COMPOSE
+    networks:
+      proxy:
+        aliases:
+          - $project
+networks:
+  proxy:
+    external: true
+    name: "$proxy_network"
+COMPOSE
+fi
 
 transaction=1
 # Publish the recovery marker on the same filesystem as the deployment.
@@ -179,18 +197,10 @@ if (( ! healthy )); then
   exit 1
 fi
 
-printf '%s {\n  reverse_proxy 127.0.0.1:%s\n}\n' "$domain" "$host_port" > "$work/site"
+printf '%s {\n  reverse_proxy %s\n}\n' "$domain" "$upstream" > "$work/site"
 install -m 0644 "$work/site" "$site.next"
 mv -f -- "$site.next" "$site"
-if ! grep -Fxq "$import" "$config"; then
-  caddy_tmp=$(mktemp /etc/caddy/.launchpad-Caddyfile.XXXXXX)
-  cp -p -- "$config" "$caddy_tmp"
-  printf '\n%s\n' "$import" >> "$caddy_tmp"
-  caddy validate --config "$caddy_tmp" --adapter caddyfile
-  mv -f -- "$caddy_tmp" "$config"
-fi
-caddy validate --config "$config" --adapter caddyfile
-systemctl reload caddy
+write_proxy_config
 
 # Rename before deleting so a terminated cleanup cannot leave half a backup.
 clear_pending

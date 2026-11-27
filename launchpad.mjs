@@ -284,7 +284,8 @@ async function wizard(mode, showFiles) {
     }
     console.log('Deploy ' + plan.repository + ' (' + env.branch + ') to '
       + plan.ssh.user + '@' + plan.vps + ' at https://' + env.domain + '.');
-    if (!(await yes('Deploy this environment now', 'n'))) {
+    if (!(await yes('Deploy this environment now', 'n',
+      'Launchpad checks Docker and Caddy first and installs missing packages on supported servers.'))) {
       console.log('Deployment canceled. Project is saved.');
       return;
     }
@@ -382,7 +383,7 @@ function showPlan(plan, showFiles) {
   section('Deployment summary');
   console.log('Repository: ' + plan.repository);
   console.log('VPS: ' + plan.vps);
-  console.log('Target: Ubuntu VPS with Docker Compose and host Caddy');
+  console.log('Target: Ubuntu or Debian VPS with Docker Compose and Caddy');
   for (const env of plan.environments) {
     const directory = '/opt/apps/' + plan.app + '/' + env.name;
     const services = ['Node.js', ...(env.postgres ? ['PostgreSQL'] : []), ...(env.redis ? ['Redis'] : [])];

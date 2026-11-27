@@ -3,7 +3,8 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8');
+const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8')
+  .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'));
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
 function run(command, args, options) {
