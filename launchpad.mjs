@@ -8,6 +8,9 @@ import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
+const emailOptions = args.filter(arg => arg.startsWith('--tls-email='));
+const tlsEmail = emailOptions[0]?.slice('--tls-email='.length);
+const acmeTerms = args.includes('--accept-acme-terms');
 
 const githubHost = 'github.com';
 
@@ -291,6 +294,10 @@ async function wizard(mode, showFiles) {
     }
 
     connectGitHub();
+    if (tlsEmail) {
+      project.plan.tlsEmail = tlsEmail;
+      save();
+    }
     prompt.close();
     project.releases ??= {};
     const release = { status: 'deployment started', date: new Date().toISOString() };
@@ -383,7 +390,7 @@ function showPlan(plan, showFiles) {
   section('Deployment summary');
   console.log('Repository: ' + plan.repository);
   console.log('VPS: ' + plan.vps);
-  console.log('Target: Ubuntu or Debian VPS with Docker Compose and Caddy');
+  console.log('Target: Ubuntu or Debian VPS with Docker Compose and Caddy or Nginx');
   for (const env of plan.environments) {
     const directory = '/opt/apps/' + plan.app + '/' + env.name;
     const services = ['Node.js', ...(env.postgres ? ['PostgreSQL'] : []), ...(env.redis ? ['Redis'] : [])];
@@ -414,7 +421,12 @@ try {
   if (args.length === 1 && args[0] === 'login') {
     connectGitHub();
     console.log('GitHub connected. Run vps-launchpad to choose a repository.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup'].includes(arg))) {
+  } else if (emailOptions.length > 1
+      || Boolean(tlsEmail) !== acmeTerms
+      || (emailOptions.length && !/^[a-z0-9][a-z0-9.!_+%-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(tlsEmail))
+      || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
+    throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
@@ -422,7 +434,8 @@ try {
       '       vps-launchpad deploy [--show-files]\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
-      '  --show-files  Print Docker Compose, env examples, and Caddy fragments.');
+      '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
+      '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
     const mode = args.includes('--deploy') || args.includes('deploy') ? 'deploy' : args.includes('setup') ? 'setup' : 'preview';

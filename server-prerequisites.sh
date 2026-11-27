@@ -129,7 +129,100 @@ configure_container_proxy() {
   echo "Reusing Caddy container $(docker inspect -f '{{.Name}}' "$caddy_container") and its host Caddyfile at $config."
 }
 
-prepare_caddy() {
+prepare_nginx() {
+  proxy_kind=nginx
+  config=/etc/nginx/nginx.conf
+  site_dir=/etc/nginx/conf.d
+  site="$site_dir/vps-launchpad-$project.conf"
+  nginx_webroot=/var/lib/vps-launchpad/acme
+  nginx_cert="/etc/letsencrypt/live/$domain"
+  [[ -f $config && -d $site_dir ]] || { echo "Nginx must use /etc/nginx and conf.d." >&2; return 1; }
+  if ! nginx -T 2>/dev/null | grep -E '^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf\.d/\*\.conf[[:space:]]*;' >/dev/null; then
+    echo "Nginx must include /etc/nginx/conf.d/*.conf for Launchpad routes." >&2
+    return 1
+  fi
+  echo "Reusing host Nginx. Launchpad route: $site"
+}
+
+reload_nginx() {
+  local output
+  if ! output=$(nginx -T 2>&1); then
+    # nginx -T prints the config only if validation succeeds.
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+  if grep -F "conflicting server name \"$domain\"" <<< "$output" >/dev/null; then
+    echo "Nginx already has a route for $domain. Launchpad won't replace it." >&2
+    return 1
+  fi
+  if [[ -f $site ]] && ! grep -Fx "# configuration file $site:" <<< "$output" >/dev/null; then
+    echo "Nginx did not load $site. Check its conf.d include." >&2
+    return 1
+  fi
+  systemctl reload nginx
+}
+
+write_nginx_site() {
+  local mode=$1
+  {
+    printf 'server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n' "$domain"
+    cat <<NGINX
+    location ^~ /.well-known/acme-challenge/ {
+        root $nginx_webroot;
+        try_files \$uri =404;
+    }
+NGINX
+    if [[ $mode == https ]]; then
+      printf '    location / { return 301 https://%s$request_uri; }\n' "$domain"
+    else
+      printf '    location / { return 503; }\n'
+    fi
+    printf '}\n'
+    if [[ $mode == https ]]; then
+      cat <<NGINX
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $domain;
+    ssl_certificate $nginx_cert/fullchain.pem;
+    ssl_certificate_key $nginx_cert/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:$host_port;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX
+    fi
+  } > "$work/nginx-site" || return 1
+  install -m 0644 "$work/nginx-site" "$site.next" &&
+    mv -f -- "$site.next" "$site" &&
+    reload_nginx
+}
+
+finish_nginx_site() {
+  install -d -m 0755 "$nginx_webroot"
+  if [[ ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ]]; then
+    command -v certbot >/dev/null || apt_install certbot || return 1
+    write_nginx_site challenge || return 1
+    certbot certonly --webroot --webroot-path "$nginx_webroot" --cert-name "$domain" -d "$domain" \
+      --non-interactive --agree-tos --email "$tls_email" </dev/null || return 1
+  fi
+  write_nginx_site https || return 1
+  if command -v certbot >/dev/null && [[ -d /etc/letsencrypt/renewal-hooks ]]; then
+    local hook=/etc/letsencrypt/renewal-hooks/deploy/vps-launchpad-nginx
+    if [[ ! -e $hook ]]; then
+      install -d -m 0755 "$(dirname "$hook")"
+      printf '%s\n' '#!/bin/sh' 'nginx -t && systemctl reload nginx' > "$work/certbot-hook"
+      install -m 0755 "$work/certbot-hook" "$hook"
+    fi
+  fi
+}
+
+prepare_proxy() {
+  proxy_kind=caddy;
   caddy_container=''
   proxy_network=''
   upstream="127.0.0.1:$host_port"
@@ -149,6 +242,16 @@ prepare_caddy() {
       return 1
     fi
     echo "Reusing the host Caddy service."
+  elif command -v nginx >/dev/null && systemctl is-active --quiet nginx &&
+       ss -Hltnp '( sport = :80 or sport = :443 )' | grep -F '"nginx"' >/dev/null; then
+    prepare_nginx || return 1
+    if [[ ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ]]; then
+      if [[ -z $tls_email ]]; then
+        echo "Nginx needs a certificate for $domain. Retry with: vps-launchpad deploy --tls-email=YOUR_EMAIL --accept-acme-terms" >&2
+        return 1
+      fi
+    fi
+    return 0
   else
     local listeners
     listeners=$(ss -Hltnp '( sport = :80 or sport = :443 )') || return 1
@@ -178,6 +281,7 @@ prepare_caddy() {
 }
 
 write_proxy_config() {
+  if [[ $proxy_kind == nginx ]]; then reload_nginx; return; fi
   local candidate="$work/Caddyfile.next"
   local backup="$work/Caddyfile.backup"
   local begin='# BEGIN VPS LAUNCHPAD ROUTES'

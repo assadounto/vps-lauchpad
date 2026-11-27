@@ -79,3 +79,15 @@ The CLI prints configuration and a proposed pipeline. VPS provisioning, deploy a
 ## Deployment credentials
 
 Launchpad stores one dedicated SSH key per VPS address and port under `~/.vps-launchpad/keys`, with private key permissions restricted to your account. It installs only the public key on the VPS. The key is restricted to the Launchpad dispatcher, and the deploy user can run only the root-owned deployment helper for each environment registered by an administrator. The deploy account is not added to the Docker group. Keep the Mac and its Launchpad keys protected. The same saved VPS key is reused when enrolling another environment.
+
+## Deploy to a VPS that already runs Nginx
+
+Launchpad can reuse the host's active `nginx` systemd service when its configuration includes `/etc/nginx/conf.d/*.conf`. It puts each route in its own file and checks the complete Nginx configuration before reloading. Existing server blocks are preserved. IPv4 and IPv6 HTTP and HTTPS listeners are configured for the new hostname.
+
+If the VPS already has a certificate at `/etc/letsencrypt/live/APP_DOMAIN`, run `vps-launchpad deploy`. Otherwise, review the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/) and run:
+
+```sh
+vps-launchpad deploy --tls-email=you@example.com --accept-acme-terms
+```
+
+Point the hostname to the VPS first and ensure the public HTTP challenge path on port 80 reaches Nginx. Launchpad installs Certbot when needed and uses its webroot challenge. The email is saved in the project so a retry does not require flags again. Existing Caddy deployments continue to use Caddy.

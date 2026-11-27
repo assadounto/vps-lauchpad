@@ -8,6 +8,7 @@ host_port=$4
 app_port=$5
 repository=$6
 commit=$7
+tls_email=${8:-}
 project="$app-$environment"
 directory="/opt/apps/$app/$environment"
 active="$directory/compose.yml"
@@ -79,7 +80,7 @@ trap 'exit 143' TERM
 
 echo "Checking VPS software and HTTPS routing."
 prepare_docker
-prepare_caddy
+prepare_proxy
 
 install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
 printf '%s\n' "$repository" "$domain" "$host_port" > "$work/owner"
@@ -204,10 +205,14 @@ if (( ! healthy )); then
   exit 1
 fi
 
-printf '%s {\n  reverse_proxy %s\n}\n' "$domain" "$upstream" > "$work/site"
-install -m 0644 "$work/site" "$site.next"
-mv -f -- "$site.next" "$site"
-write_proxy_config
+if [[ $proxy_kind == nginx ]]; then
+  finish_nginx_site
+else
+  printf '%s {\n  reverse_proxy %s\n}\n' "$domain" "$upstream" > "$work/site"
+  install -m 0644 "$work/site" "$site.next"
+  mv -f -- "$site.next" "$site"
+  write_proxy_config
+fi
 
 # Rename before deleting so a terminated cleanup cannot leave half a backup.
 clear_pending
