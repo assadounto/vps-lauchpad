@@ -79,6 +79,14 @@ if [[ $operation == info ]]; then
   exit 0
 fi
 
+if [[ $operation == env-view ]]; then
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; exit 1; }
+    cat -- "$file"
+  fi
+  exit 0
+fi
+
 if [[ $operation == env-list ]]; then
   list_names
   exit 0

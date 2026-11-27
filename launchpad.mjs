@@ -203,8 +203,33 @@ async function wizard(mode, showFiles) {
         section('App environment variables', appEnvPath);
         const names = manage(plan, env, 'env-list', '', args);
         console.log(names ? names.split('\n').map(name => '  ' + name + ' = [hidden]').join('\n') : '  No app variables saved.');
-        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'Remove a variable', 'Done']);
+        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'View full app.env', 'Remove a variable', 'Done']);
         if (action === 'Done') return;
+        if (action === 'View full app.env') {
+          if (!(await yes('Show all saved values in this terminal', 'n',
+            'Values will be visible in terminal scrollback.'))) continue;
+          let contents;
+          try {
+            contents = manage(plan, env, 'env-view', '', args);
+          } catch (error) {
+            console.log('  ' + error.message);
+            if (!(await yes('Refresh the VPS helper and retry', 'n'))) continue;
+            prompt.close();
+            args = enrollManagement(plan, env);
+            prompt = openPrompt();
+            contents = manage(plan, env, 'env-view', '', args);
+          }
+          section(env.name + ' · app.env', appEnvPath);
+          if (!contents) {
+            console.log('  No app variables saved.');
+          } else {
+            // Display file contents without interpreting terminal control characters.
+            const visible = contents.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
+              character => '\\x' + character.charCodeAt(0).toString(16).padStart(2, '0'));
+            stdout.write(visible + (visible.endsWith('\n') ? '' : '\n'));
+          }
+          continue;
+        }
 
         const changes = [];
         let operation = 'env-merge';

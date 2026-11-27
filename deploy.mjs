@@ -24,7 +24,7 @@ export function manage(plan, env, operation, payload = '', args = savedSshArgs(p
   if (result.status !== 0) {
     throw new Error('VPS inspection or env command failed. To install the latest server helper, run deploy or reopen env and enroll.');
   }
-  return result.stdout.trimEnd();
+  return operation === 'env-view' ? result.stdout : result.stdout.trimEnd();
 }
 
 function run(command, args, options) {

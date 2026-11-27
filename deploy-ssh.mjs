@@ -64,7 +64,7 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript) {
     const helper = '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
       + 'IFS= read -r request\n'
       + 'if [[ $request == ' + quote('probe ' + version) + ' ]]; then printf "launchpad-ready\\n"; exit 0; fi\n'
-      + 'case "$request" in info|env-list|env-merge|env-remove) exec bash -c '
+      + 'case "$request" in info|env-list|env-view|env-merge|env-remove) exec bash -c '
       + quote(manageScript) + ' launchpad-manage ' + settings + ' "$request";; esac\n'
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
       + 'read -r tls_email\n'
