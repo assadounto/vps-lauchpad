@@ -6,16 +6,23 @@ environment=$2
 domain=$3
 host_port=$4
 app_port=$5
+repository=$6
+commit=$7
 project="$app-$environment"
 directory="/opt/apps/$app/$environment"
+active="$directory/compose.yml"
+pending="$directory/.pending"
 site_dir=/etc/caddy/launchpad
 site="$site_dir/$project.caddy"
 config=/etc/caddy/Caddyfile
+import='import /etc/caddy/launchpad/*.caddy'
 
 if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
       ! $environment =~ ^(production|development)$ ||
       ! $domain =~ ^[a-z0-9][a-z0-9.-]+$ ||
-      ! $host_port =~ ^[0-9]{1,5}$ || ! $app_port =~ ^[0-9]{1,5}$ ]]; then
+      ! $host_port =~ ^[0-9]{1,5}$ || ! $app_port =~ ^[0-9]{1,5}$ ||
+      ! $repository =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ||
+      ! $commit =~ ^[0-9a-f]{40}$ ]]; then
   echo "Invalid deployment settings." >&2
   exit 1
 fi
@@ -26,54 +33,85 @@ done
 docker compose version >/dev/null
 docker info >/dev/null
 systemctl is-active --quiet caddy || { echo "Start the host Caddy service first." >&2; exit 1; }
-caddy validate --config "$config" --adapter caddyfile
 
 exec 9>/run/lock/vps-launchpad.lock
-flock -n 9 || { echo "Another Launchpad deployment is running." >&2; exit 1; }
-
-if [[ -e $directory || -L $directory || -e $site || -L $site ]]; then
-  echo "This environment already has files on the VPS: $directory or $site." >&2
-  exit 1
-fi
-if [[ -n $(docker ps -aq --filter "label=com.docker.compose.project=$project") ]]; then
-  echo "A Docker Compose project named $project already exists." >&2
-  exit 1
-fi
-if [[ -n $(ss -H -ltn "sport = :$host_port") ]]; then
-  echo "VPS port $host_port is already in use. Choose a different port in the wizard." >&2
-  exit 1
-fi
+flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it finishes." >&2; exit 1; }
 
 work=$(mktemp -d)
-config_changed=0
-site_created=0
-compose_created=0
-app_started=0
+image="$project:$commit-${work##*.}"
+transaction=0
+
+compose() {
+  docker compose --project-name "$project" -f "$1" "\${@:2}"
+}
+
+clear_pending() {
+  local finished
+  finished=$(mktemp -d "$directory/.completed.XXXXXX") &&
+    mv -T -- "$pending" "$finished" &&
+    rm -rf -- "$finished"
+}
+
+rollback() {
+  echo "Recovering the previous state for $project."
+  if [[ -f $pending/previous.yml ]]; then
+    cp -- "$pending/previous.yml" "$directory/compose.restore" &&
+      mv -f -- "$directory/compose.restore" "$active" &&
+      compose "$active" up -d || return 1
+  elif [[ -f $active ]]; then
+    compose "$active" down && rm -f -- "$active" || return 1
+  fi
+  if [[ -f $pending/previous.caddy ]]; then
+    cp -- "$pending/previous.caddy" "$site" || return 1
+  elif [[ -f $site ]]; then
+    rm -f -- "$site" || return 1
+  fi
+  caddy validate --config "$config" --adapter caddyfile && systemctl reload caddy || return 1
+  clear_pending || return 1
+}
 
 cleanup() {
   status=$?
-  if (( status != 0 )); then
-    if (( site_created )); then rm -f -- "$site"; fi
-    if (( config_changed )); then cp -p -- "$work/Caddyfile" "$config"; fi
-    if (( site_created || config_changed )); then
-      systemctl reload caddy || echo "Caddy rollback reload failed. Inspect the service on the VPS." >&2
-    fi
-    if (( app_started )); then
-      if ! docker compose --project-name "$project" -f "$directory/compose.yml" down; then
-        echo "Container cleanup failed. Inspect $directory before retrying." >&2
-        compose_created=0
-      fi
-    fi
-    if (( compose_created )); then
-      rm -f -- "$directory/compose.yml"
-      rmdir -- "$directory" || true
-    fi
+  if (( status != 0 && transaction )) && [[ -d $pending ]]; then
+    rollback || echo "Automatic recovery did not finish. The next deployment will retry recovery." >&2
   fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
+printf '%s\n' "$repository" "$domain" "$host_port" > "$work/owner"
+if [[ -e $directory || -L $directory ]]; then
+  if [[ -L $directory || ! -f $directory/.launchpad-owner ]]; then
+    echo "Existing deployment is outside saved-plan management: $directory." >&2
+    exit 1
+  fi
+  if ! cmp -s -- "$work/owner" "$directory/.launchpad-owner"; then
+    echo "The saved repository, domain, or VPS port differs from the registered deployment." >&2
+    exit 1
+  fi
+else
+  if [[ -e $site || -L $site ]] || [[ -n $(docker ps -aq --filter "label=com.docker.compose.project=$project") ]]; then
+    echo "The Caddy site or Docker project is already in use." >&2
+    exit 1
+  fi
+  if [[ -n $(ss -H -ltn "sport = :$host_port") ]]; then
+    echo "VPS port $host_port is already in use. Edit the port in setup." >&2
+    exit 1
+  fi
+  owner_staging=$(mktemp -d "$(dirname "$directory")/.launchpad.XXXXXX")
+  install -m 0644 "$work/owner" "$owner_staging/.launchpad-owner"
+  mv -T -- "$owner_staging" "$directory"
+fi
+
+if [[ -d $pending ]]; then rollback; fi
+if [[ ! -f $active && -n $(ss -H -ltn "sport = :$host_port") ]]; then
+  echo "VPS port $host_port is already in use." >&2
+  exit 1
+fi
 
 mkdir "$work/source"
 tar -xzf - -C "$work/source" --strip-components=1 --no-same-owner --no-same-permissions
@@ -97,18 +135,19 @@ DOCKERFILE
   if [[ ! -f .dockerignore ]]; then
     printf '%s\n' 'node_modules' '.git' '.env' '.env.*' > .dockerignore
   fi
-  docker build -f "$work/Dockerfile" -t "$project:launchpad" .
+  docker build -f "$work/Dockerfile" -t "$image" .
 else
-  docker build -t "$project:launchpad" .
+  docker build -t "$image" .
 fi
 
-install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
-mkdir -- "$directory"
-compose_created=1
-cat > "$directory/compose.yml" <<COMPOSE
+
+mkdir -- "$work/transaction"
+if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
+if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
+cat > "$work/compose.yml" <<COMPOSE
 services:
   app:
-    image: $project:launchpad
+    image: $image
     restart: unless-stopped
     environment:
       NODE_ENV: production
@@ -117,8 +156,15 @@ services:
       - "127.0.0.1:$host_port:$app_port"
 COMPOSE
 
-app_started=1
-docker compose --project-name "$project" -f "$directory/compose.yml" up -d
+transaction=1
+# Publish the recovery marker on the same filesystem as the deployment.
+staging=$(mktemp -d "$directory/.pending.XXXXXX")
+cp -a -- "$work/transaction/." "$staging/"
+mv -T -- "$staging" "$pending"
+install -m 0644 "$work/compose.yml" "$directory/compose.next"
+mv -f -- "$directory/compose.next" "$active"
+
+compose "$active" up -d
 healthy=0
 for ((attempt=1; attempt<=15; attempt++)); do
   if curl --fail --silent --max-time 3 "http://127.0.0.1:$host_port/health" >/dev/null; then
@@ -128,19 +174,25 @@ for ((attempt=1; attempt<=15; attempt++)); do
   sleep 2
 done
 if (( ! healthy )); then
-  docker compose --project-name "$project" -f "$directory/compose.yml" logs --tail 30
+  compose "$active" logs --tail 30
   echo "App did not respond successfully at /health." >&2
   exit 1
 fi
 
-cp -p -- "$config" "$work/Caddyfile"
-site_created=1
-printf '%s {\n  reverse_proxy 127.0.0.1:%s\n}\n' "$domain" "$host_port" > "$site"
-import='import /etc/caddy/launchpad/*.caddy'
+printf '%s {\n  reverse_proxy 127.0.0.1:%s\n}\n' "$domain" "$host_port" > "$work/site"
+install -m 0644 "$work/site" "$site.next"
+mv -f -- "$site.next" "$site"
 if ! grep -Fxq "$import" "$config"; then
-  config_changed=1
-  printf '\n%s\n' "$import" >> "$config"
+  caddy_tmp=$(mktemp /etc/caddy/.launchpad-Caddyfile.XXXXXX)
+  cp -p -- "$config" "$caddy_tmp"
+  printf '\n%s\n' "$import" >> "$caddy_tmp"
+  caddy validate --config "$caddy_tmp" --adapter caddyfile
+  mv -f -- "$caddy_tmp" "$config"
 fi
 caddy validate --config "$config" --adapter caddyfile
 systemctl reload caddy
-printf 'Deployed %s at https://%s\n' "$project" "$domain"
+
+# Rename before deleting so a terminated cleanup cannot leave half a backup.
+clear_pending
+transaction=0
+printf 'Deployed %s (%s) at https://%s\n' "$project" "$commit" "$domain"

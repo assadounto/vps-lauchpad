@@ -41,17 +41,26 @@ vps-launchpad --demo --show-files
 
 The demo shows the DNS records without making lookups and runs without GitHub login. It maps `main` to production and `dev` to development, with separate services, volumes, domains, and host ports.
 
-## Deploy a standalone Node.js API
+## Save a project and deploy it
 
 ```sh
-vps-launchpad --deploy
+vps-launchpad setup
+vps-launchpad deploy
 ```
 
-Choose your GitHub repository and branches, then select the one environment to deploy. Answer No to PostgreSQL and Redis for that environment. Point its domain to the VPS before deploying. Launchpad downloads the selected branch using your local GitHub CLI session and sends the source over SSH. It builds the root Dockerfile if present or generates one for an npm app with a root `package.json` and `npm start`. The fallback Dockerfile expects an app that can start without a separate build step. The app must listen on `0.0.0.0` and answer `GET /health` with a successful HTTP status.
+Setup saves after each completed answer in `~/.vps-launchpad/projects`. Run setup again and pick the existing project to resume or edit it. Launchpad stores project settings and deployment status, while your GitHub login and SSH credentials remain with GitHub CLI and OpenSSH. Plain `vps-launchpad --show-files` is a preview without local project storage.
+
+### Deploy a standalone Node.js API
+
+```sh
+vps-launchpad deploy
+```
+
+Choose a saved project and one environment to deploy. Launchpad resolves the selected branch to a commit before downloading the source. Answer No to PostgreSQL and Redis for that environment. Point its domain to the VPS before deploying. Launchpad downloads the selected branch using your local GitHub CLI session and sends the source over SSH. It builds the root Dockerfile if present or generates one for an npm app with a root `package.json` and `npm start`. The fallback Dockerfile expects an app that can start without a separate build step. The app must listen on `0.0.0.0` and answer `GET /health` with a successful HTTP status.
 
 The VPS needs Docker with Compose, curl, and Caddy running as a systemd service with `/etc/caddy/Caddyfile`. Connect using an existing SSH user with root access or noninteractive sudo. Launchpad checks the selected port, starts the container on loopback, checks the app, and adds a validated Caddy route. The CLI then checks public HTTPS from your computer.
 
-This command handles first deployments only. It stops if the environment already exists. Server package installation, deploy user creation, databases, and GitHub Actions setup are pending.
+Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Server package installation, deploy user creation, databases, and GitHub Actions setup are pending.
 
 ## What the preview assumes
 
