@@ -43,19 +43,34 @@ prepare_docker() {
 }
 
 discover_caddy_container() {
-  local id image name ports
+  local id name image mode port binding
   local -a matches=()
-  while IFS=$'\t' read -r id image name ports; do
+  local -a bindings=()
+  local template='{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{range $port, $maps := .NetworkSettings.Ports}}{{range $maps}}{{.HostIp}}:{{.HostPort}}->{{$port}},{{end}}{{end}}'
+  docker_web_ports=()
+  local ids
+  ids=$(docker ps -q) || return 1
+  while IFS= read -r id; do
     [[ -n $id ]] || continue
-    if [[ "${image,,} ${name,,}" == *caddy* ]] &&
-       docker exec "$id" caddy version >/dev/null 2>&1; then
-      if [[ $ports =~ :(80|443)-\> ]] || [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$id") == host ]]; then
+    local details
+    details=$(docker inspect -f "$template" "$id") || return 1
+    IFS='|' read -r id name image mode binding <<< "$details"
+    IFS=',' read -ra bindings <<< "$binding"
+    local owns_web_port=0
+    for port in "${bindings[@]}"; do
+      if [[ $port =~ :(80|443)-\>[0-9]+/tcp$ ]]; then
+        docker_web_ports+=("${name#/} ($image) publishes $port")
+        owns_web_port=1
+      fi
+    done
+    if (( owns_web_port )) || [[ $mode == host ]]; then
+      if docker exec "$id" caddy version >/dev/null 2>&1; then
         matches+=("$id")
       fi
     fi
-  done < <(docker ps --format '{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.Ports}}')
+  done <<< "$ids"
   if (( ${#matches[@]} > 1 )); then
-    echo "Multiple running Caddy containers appear to own HTTP or HTTPS. Select a single proxy on the VPS before retrying." >&2
+    echo "Multiple Caddy containers could serve HTTP or HTTPS. Launchpad stopped before changing the proxy." >&2
     return 1
   fi
   caddy_container=${matches[0]:-}
@@ -135,9 +150,19 @@ prepare_caddy() {
     fi
     echo "Reusing the host Caddy service."
   else
-    if [[ -n $(ss -Hltn '( sport = :80 or sport = :443 )') ]] ||
-       docker ps --format '{{.Ports}}' | grep -E ':(80|443)->' >/dev/null; then
-      echo "Ports 80 or 443 are already in use by another proxy or service. Launchpad will not replace it." >&2
+    local listeners
+    listeners=$(ss -Hltnp '( sport = :80 or sport = :443 )') || return 1
+    if [[ -n $listeners ]] || (( ${#docker_web_ports[@]} > 0 )); then
+      echo "Ports 80 or 443 are occupied. Launchpad stopped before changing the proxy." >&2
+      if (( ${#docker_web_ports[@]} > 0 )); then
+        printf '  Docker: %s\n' "${docker_web_ports[@]}" >&2
+      fi
+      if [[ -n $listeners ]]; then
+        printf '  VPS listeners:\n%s\n' "$listeners" >&2
+      fi
+      if [[ $listeners == *'"caddy"'* ]]; then
+        echo "Caddy is listening, but it is outside the supported caddy system service or detected Docker setup." >&2
+      fi
       return 1
     fi
     if ! command -v caddy >/dev/null; then
