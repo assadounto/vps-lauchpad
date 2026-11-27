@@ -154,9 +154,15 @@ async function wizard(mode, showFiles) {
     let project = { answers: {}, releases: {} };
     if (mode !== 'preview' && projects.length) {
       section('Saved projects');
-      const choices = mode === 'setup' ? ['Set up a new project', ...plans] : plans;
-      const selected = await pick(mode === 'setup' ? 'Create or open a project' : 'Select project', choices);
-      if (plans.includes(selected)) project = projects[plans.indexOf(selected)];
+      const choices = mode === 'setup' ? [...plans, 'Set up a new project'] : plans;
+      const selected = await pick(mode === 'setup' ? 'Open a saved project or start a new one' : 'Select project', choices, plans[0]);
+      if (plans.includes(selected)) {
+        project = projects[plans.indexOf(selected)];
+        const repo = project.answers.repository ?? project.plan?.repository ?? project.defaults?.repository;
+        if (repo) console.log('  Opened saved project: ' + repo);
+      } else {
+        console.log('  Starting a new project.');
+      }
     }
     if (mode === 'info' || mode === 'env') {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
@@ -391,9 +397,14 @@ async function wizard(mode, showFiles) {
         console.log('Resuming setup. Saved answers will be reused.');
       }
 
-      section('GitHub repository', 'Select the repo containing the app you want to deploy.');
-      const validRepo = value => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(value);
+      const validRepo = value => typeof value === 'string' && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(value);
+      const savedRepo = [project.answers.repository, project.plan?.repository, project.defaults?.repository].find(validRepo);
+      if (savedRepo && project.answers.repository !== savedRepo) {
+        project.answers.repository = savedRepo;
+        save();
+      }
       const repository = await answer('repository', async previous => {
+        section('GitHub repository', 'Select the repo containing the app you want to deploy.');
         const repos = githubList('user/repos?per_page=100&sort=updated', '.[].full_name');
         const manual = 'Enter owner/repository manually';
         if (previous && !repos.includes(previous)) repos.unshift(previous);
