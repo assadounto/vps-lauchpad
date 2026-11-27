@@ -233,7 +233,7 @@ async function wizard(mode, showFiles) {
 
       const plan = { repository, vps, app, appPort, environments };
       if (mode !== 'preview') {
-        section('SSH connection', 'Use the same login you already use to connect to this VPS.');
+        section('SSH connection', 'Use your existing administrator login for one-time deploy key enrollment.');
         const validUser = value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value);
         const user = await answer('ssh.user', previous => ask('SSH username', previous, validUser, {
           hint: 'Enter just the username before @ in your SSH command, for example ubuntu for ssh ubuntu@your-vps.',
@@ -283,9 +283,9 @@ async function wizard(mode, showFiles) {
       throw new Error('Deployment supports standalone Node apps. Edit this environment in setup to remove PostgreSQL and Redis.');
     }
     console.log('Deploy ' + plan.repository + ' (' + env.branch + ') to '
-      + plan.ssh.user + '@' + plan.vps + ' at https://' + env.domain + '.');
+      + plan.vps + ' at https://' + env.domain + '.');
     if (!(await yes('Deploy this environment now', 'n',
-      'Launchpad checks Docker and Caddy first and installs missing packages on supported servers.'))) {
+      'Launchpad registers a deploy key if needed, then checks Docker and Caddy and installs missing packages on supported servers.'))) {
       console.log('Deployment canceled. Project is saved.');
       return;
     }

@@ -118,9 +118,16 @@ if [[ ! -f $active && -n $(ss -H -ltn "sport = :$host_port") ]]; then
   exit 1
 fi
 
-mkdir "$work/source"
-tar -xzf - -C "$work/source" --strip-components=1 --no-same-owner --no-same-permissions
+chmod 0711 "$work"
+install -d -o launchpad-deploy -m 0755 "$work/source"
+runuser -u launchpad-deploy -- tar -xzf - -C "$work/source" \
+  --strip-components=1 --no-same-owner --no-same-permissions
 cd "$work/source"
+for file in Dockerfile Dockerfile.dockerignore .dockerignore; do
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file ]] || { echo "$file must be a regular file." >&2; exit 1; }
+  fi
+done
 
 if [[ ! -f Dockerfile ]]; then
   [[ -f package.json ]] || { echo "A root package.json or Dockerfile is required." >&2; exit 1; }

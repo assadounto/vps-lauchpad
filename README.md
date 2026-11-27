@@ -60,13 +60,13 @@ vps-launchpad deploy
 
 Choose a saved project and one environment to deploy. Launchpad resolves the selected branch to a commit before downloading the source. Answer No to PostgreSQL and Redis for that environment. Point its domain to the VPS before deploying. Launchpad downloads the selected branch using your local GitHub CLI session and sends the source over SSH. It builds the root Dockerfile if present or generates one for an npm app with a root `package.json` and `npm start`. The fallback Dockerfile expects an app that can start without a separate build step. The app must listen on `0.0.0.0` and answer `GET /health` with a successful HTTP status.
 
-Connect using an existing SSH user with root access or noninteractive sudo. During deploy, Launchpad checks Docker and Compose and installs missing packages from the server's configured repositories on Ubuntu or Debian. Package availability depends on the distribution and the existing Docker installation.
+Provide an existing SSH administrator with root or sudo access. On the first deployment of an environment, Launchpad creates or reuses its dedicated `launchpad-deploy` account, registers that environment, and tests the deploy key. Subsequent deployments use key-only SSH. Enrollment may run again for new environments, configuration changes, or deployment helper updates. Your admin password is never saved. During deploy, Launchpad checks Docker and Compose and installs missing packages from the server's configured repositories on Ubuntu or Debian. Package availability depends on the distribution and the existing Docker installation.
 
 Launchpad reuses a compatible host Caddy service, or a detected Caddy container using a host bind mount for its Caddyfile and host networking or an unambiguous user-defined bridge network. If there is no proxy and ports 80 and 443 are free, Launchpad installs and starts host Caddy. If a different proxy occupies those ports, it stops with a message.
 
 Host Caddy imports routes from `/etc/caddy/launchpad/`. For Docker Caddy, each managed route lives under `/etc/vps-launchpad/caddy/`, and Launchpad keeps a marked section in the bind-mounted Caddyfile in sync with those files. Launchpad preserves the rest of the Caddyfile, validates configuration before reloading, and checks public HTTPS from your computer.
 
-Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Dedicated deploy user creation, database provisioning, and GitHub Actions setup are pending.
+Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Database provisioning and GitHub Actions setup are pending.
 
 ## What the preview assumes
 
@@ -75,3 +75,7 @@ Run deploy again to update a managed environment. Launchpad restores its previou
 - Each environment would get its own `app.env` and, when applicable, `db.env` on the VPS. Replace the example password values before use. For Prisma, the release image needs the Prisma CLI and migration files.
 
 The CLI prints configuration and a proposed pipeline. VPS provisioning, deploy account setup, GitHub Actions workflow installation, and secret upload are pending. A dedicated GitHub App is not required to try it.
+
+## Deployment credentials
+
+Launchpad stores one dedicated SSH key per VPS address and port under `~/.vps-launchpad/keys`, with private key permissions restricted to your account. It installs only the public key on the VPS. The key is restricted to the Launchpad dispatcher, and the deploy user can run only the root-owned deployment helper for each environment registered by an administrator. The deploy account is not added to the Docker group. Keep the Mac and its Launchpad keys protected. The same saved VPS key is reused when enrolling another environment.

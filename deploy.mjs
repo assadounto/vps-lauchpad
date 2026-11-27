@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { prepareSsh } from './deploy-ssh.mjs';
 
 const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8')
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'));
-const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
 function run(command, args, options) {
   const result = spawnSync(command, args, options);
@@ -15,6 +15,7 @@ function run(command, args, options) {
 }
 
 export function deploy(plan, env, ssh) {
+  const sshArgs = prepareSsh(plan, env, ssh, remoteScript);
   const directory = mkdtempSync(join(tmpdir(), 'vps-launchpad-'));
   try {
     const commit = run('gh', ['api', '--hostname', 'github.com', '--method', 'GET',
@@ -24,6 +25,7 @@ export function deploy(plan, env, ssh) {
     const archive = join(directory, 'source.tar.gz');
     const output = openSync(archive, 'wx', 0o600);
     try {
+      writeSync(output, commit + '\n');
       console.log('Downloading ' + plan.repository + ' at ' + env.branch + ' (' + commit.slice(0, 12) + ') using your GitHub session.');
       run('gh', ['api', '--hostname', 'github.com', 'repos/' + plan.repository + '/tarball/' + commit], {
         stdio: ['ignore', output, 'inherit']
@@ -31,15 +33,11 @@ export function deploy(plan, env, ssh) {
     } finally {
       closeSync(output);
     }
-    if (!statSync(archive).size) throw new Error('GitHub returned an empty source archive.');
+    if (statSync(archive).size <= commit.length + 1) throw new Error('GitHub returned an empty source archive.');
 
-    const payload = [remoteScript, plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository, commit].map(quote);
-    const command = (ssh.user === 'root' ? '' : 'sudo -n ') + 'bash -c ' + payload[0]
-      + ' launchpad ' + payload.slice(1).join(' ');
     const input = openSync(archive, 'r');
     try {
-      run('ssh', ['-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-p', String(ssh.port), '-l', ssh.user,
-        '--', plan.vps, command], { stdio: [input, 'inherit', 'inherit'] });
+      run('ssh', sshArgs, { stdio: [input, 'inherit', 'inherit'] });
     } finally {
       closeSync(input);
     }
