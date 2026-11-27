@@ -138,12 +138,14 @@ async function wizard(mode, showFiles) {
     /^y/i.test(await ask(label + ' (y/n)', fallback, value => /^(y(es)?|n(o)?)$/i.test(value),
       { hint, error: 'Type yes or no.' }));
 
+  const hasCompletedPlan = project => Boolean(project.plan?.repository && project.plan.vps
+    && project.plan.app && project.plan.ssh && project.plan.environments?.length);
   const projects = mode === 'preview' ? [] : listProjects();
   const plans = projects.map(item => {
     const name = item.answers.repository ?? item.defaults?.repository ?? 'New project';
     const app = item.answers.app ?? item.defaults?.app;
     const target = item.answers.vps ?? item.defaults?.vps;
-    return [name, app, target, item.ready ? 'ready' : 'resume setup', item.id.slice(0, 8)].filter(Boolean).join(' · ');
+    return [name, app, target, item.ready || hasCompletedPlan(item) ? 'ready' : 'resume setup', item.id.slice(0, 8)].filter(Boolean).join(' · ');
   });
 
   try {
@@ -160,6 +162,30 @@ async function wizard(mode, showFiles) {
         project = projects[plans.indexOf(selected)];
         const repo = project.answers.repository ?? project.plan?.repository ?? project.defaults?.repository;
         if (repo) console.log('  Opened saved project: ' + repo);
+        if (!project.ready && hasCompletedPlan(project)) {
+          // Older releases marked a project incomplete when starting a full edit.
+          // Keep that unfinished draft, and open the most recent completed plan.
+          project.previousSetupDraft = { answers: project.answers, defaults: project.defaults };
+          const plan = project.plan;
+          project.answers = {
+            repository: plan.repository, vps: plan.vps, app: plan.app, appPort: plan.appPort,
+            'ssh.user': plan.ssh.user, 'ssh.port': plan.ssh.port,
+            addDevelopment: plan.environments.some(env => env.name === 'development'),
+            aliasDevelopment: plan.environments.some(env => Boolean(env.dnsAlias)),
+            dnsDone: true
+          };
+          for (const env of plan.environments) {
+            for (const field of ['branch', 'domain', 'hostPort', 'postgres', 'redis', 'prisma', 'actions']) {
+              if (Object.hasOwn(env, field)) project.answers[env.name + '.' + field] = env[field];
+            }
+          }
+          delete project.defaults;
+          project.ready = true;
+          if (mode === 'setup' || mode === 'deploy') saveProject(project);
+          console.log('  Using the last completed setup.');
+        } else if (mode === 'setup' && !project.ready) {
+          console.log('  This project has not finished its first setup. Continuing from the first missing answer.');
+        }
       } else {
         console.log('  Starting a new project.');
       }
@@ -303,7 +329,7 @@ async function wizard(mode, showFiles) {
 
     if (mode === 'setup' && project.ready) {
       const plan = project.plan;
-      showPlan(plan, showFiles);
+      if (showFiles) showPlan(plan, true);
 
       function saveSetting(env, name, value) {
         env[name] = value;
