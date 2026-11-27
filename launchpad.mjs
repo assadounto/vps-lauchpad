@@ -2,8 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
-import { checkHttps, deploy, isTlsEmail } from './deploy.mjs';
+import { checkHttps, deploy, isTlsEmail, enrollManagement, manage } from './deploy.mjs';
 import { listProjects, saveProject } from './projects.mjs';
+import { readFileSync, statSync } from 'node:fs';
+import { Writable } from 'node:stream';
+import { parseEnv } from 'node:util';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
@@ -58,13 +61,37 @@ function section(title, hint) {
 
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup' })[mode]);
+  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables' })[mode]);
   console.log('Press Enter to keep the value shown in brackets.');
-  const prompt = createInterface({ input: stdin, output: stdout });
-  prompt.once('SIGINT', () => {
-    console.error(mode === 'preview' ? '\nPreview stopped.' : '\nStopped. Run setup again to resume from your saved answers.');
-    process.exit(130);
+  let hideInput = false;
+  const terminal = new Writable({
+    write(chunk, encoding, done) {
+      if (hideInput) done();
+      else stdout.write(chunk, encoding, done);
+    }
   });
+  terminal.columns = stdout.columns;
+  function openPrompt() {
+    const input = createInterface({ input: stdin, output: terminal, terminal: true, historySize: 0 });
+    input.once('SIGINT', () => {
+      input.close();
+      console.error('\nStopped.');
+      process.exit(130);
+    });
+    return input;
+  }
+  let prompt = openPrompt();
+
+  async function secret(label) {
+    stdout.write('  ' + label + ': ');
+    hideInput = true;
+    try {
+      return await prompt.question('');
+    } finally {
+      hideInput = false;
+      stdout.write('\n');
+    }
+  }
 
   async function ask(label, fallback, validate, { hint, error } = {}) {
     const defaultValue = fallback != null && validate(String(fallback)) ? String(fallback) : '';
@@ -119,7 +146,7 @@ async function wizard(mode, showFiles) {
   });
 
   try {
-    if (mode === 'deploy' && !projects.length) {
+    if (['deploy', 'info', 'env'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
@@ -127,8 +154,91 @@ async function wizard(mode, showFiles) {
     if (mode !== 'preview' && projects.length) {
       section('Saved projects');
       const choices = mode === 'setup' ? ['Set up a new project', ...plans] : plans;
-      const selected = await pick(mode === 'setup' ? 'Create or open a project' : 'Project to deploy', choices);
+      const selected = await pick(mode === 'setup' ? 'Create or open a project' : 'Select project', choices);
       if (plans.includes(selected)) project = projects[plans.indexOf(selected)];
+    }
+    if (mode === 'info' || mode === 'env') {
+      if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
+      const plan = project.plan;
+      section('Environment');
+      const labels = plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain);
+      const choice = await pick('Select environment', labels, labels[1]);
+      const env = plan.environments[labels.indexOf(choice)];
+      const appEnvPath = '/opt/apps/' + plan.app + '/' + env.name + '/app.env';
+
+      if (mode === 'info') {
+        section('Saved plan');
+        console.log('Repository        ' + plan.repository);
+        console.log('Branch            ' + env.branch);
+        console.log('VPS               ' + plan.vps);
+        console.log('Public health URL https://' + env.domain + '/health');
+        console.log('Container port    ' + plan.appPort);
+        console.log('VPS port          ' + env.hostPort);
+        console.log('Compose project   ' + plan.app + '-' + env.name);
+        console.log('PostgreSQL        ' + (env.postgres ? 'Planned only' : 'Not configured'));
+        console.log('Redis             ' + (env.redis ? 'Planned only' : 'Not configured'));
+        const release = project.releases?.[env.name];
+        if (release?.commit) console.log('Last saved commit ' + release.commit);
+        section('Live VPS status');
+        try {
+          console.log(manage(plan, env, 'info'));
+        } catch (error) {
+          console.log('Unverified. ' + error.message);
+        }
+        return;
+      }
+
+      let args;
+      try {
+        manage(plan, env, 'env-list');
+      } catch {
+        if (!(await yes('Connect with your VPS administrator to enable env management', 'n'))) return;
+        prompt.close();
+        args = enrollManagement(plan, env);
+        prompt = openPrompt();
+      }
+
+      const validName = value => /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) && !['PORT', 'NODE_ENV'].includes(value);
+      for (;;) {
+        section('App environment variables', appEnvPath);
+        const names = manage(plan, env, 'env-list', '', args);
+        console.log(names ? names.split('\n').map(name => '  ' + name + ' = [hidden]').join('\n') : '  No app variables saved.');
+        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'Remove a variable', 'Done']);
+        if (action === 'Done') return;
+
+        const changes = [];
+        let operation = 'env-merge';
+        if (action === 'Import a local .env file') {
+          const path = await ask('Path to .env file', '', Boolean);
+          const fileInfo = statSync(path);
+          if (!fileInfo.isFile() || fileInfo.size > 256 * 1024) throw new Error('Choose a regular .env file no larger than 256 KB.');
+          changes.push(...Object.entries(parseEnv(readFileSync(path, 'utf8'))));
+          if (!changes.length) {
+            console.log('No variables found in that file.');
+            continue;
+          }
+        } else {
+          const name = await ask('Variable name', '', validName, {
+            error: 'Use letters, numbers, and underscores, starting with a letter or underscore. PORT and NODE_ENV are managed by Launchpad.'
+          });
+          if (action === 'Remove a variable') {
+            if (!(await yes('Remove ' + name + ' from the saved file', 'n'))) continue;
+            operation = 'env-remove';
+            changes.push([name, '']);
+          } else {
+            changes.push([name, await secret('Value (hidden; Enter saves an empty value)')]);
+          }
+        }
+
+        const invalid = changes.find(([key, value]) => !validName(key) || /[\r\n\0]/.test(value));
+        if (invalid) {
+          console.log('Only single-line values and valid app variable names are supported. Nothing was uploaded.');
+          continue;
+        }
+
+        const payload = changes.map(([key, value]) => operation === 'env-remove' ? key : key + '=' + value).join('\n') + '\n';
+        console.log(manage(plan, env, operation, payload, args));
+      }
     }
     const save = () => { if (mode !== 'preview') saveProject(project); };
 
@@ -454,22 +564,24 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
+      '       vps-launchpad info | env\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const mode = args.includes('--deploy') || args.includes('deploy') ? 'deploy' : args.includes('setup') ? 'setup' : 'preview';
-    if (mode === 'deploy' && args.includes('setup')) throw new Error('Choose either setup or deploy.');
+    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, or env.');
+    const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
-    if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with setup or deploy.');
+    if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');
     if (isDemo) {
       showDns(dnsRecords(demo));
       showPlan(demo, showFiles);

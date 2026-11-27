@@ -2,10 +2,30 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareSsh } from './deploy-ssh.mjs';
+import { prepareSsh, savedSshArgs } from './deploy-ssh.mjs';
 
 const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8')
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'));
+
+const manageScript = readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8');
+
+export function enrollManagement(plan, env) {
+  return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript);
+}
+
+export function manage(plan, env, operation, payload = '', args = savedSshArgs(plan, env)) {
+  if (!args) throw new Error('No saved SSH key for this VPS.');
+  const result = spawnSync('ssh', args, {
+    input: operation + '\n' + payload,
+    encoding: 'utf8',
+    timeout: 20_000,
+    maxBuffer: 1024 * 1024
+  });
+  if (result.status !== 0) {
+    throw new Error('VPS inspection or env command failed. To install the latest server helper, run deploy or reopen env and enroll.');
+  }
+  return result.stdout.trimEnd();
+}
 
 function run(command, args, options) {
   const result = spawnSync(command, args, options);
@@ -24,7 +44,7 @@ export function isTlsEmail(value) {
 }
 
 export async function deploy(plan, env, ssh, requestCertificate) {
-  const sshArgs = prepareSsh(plan, env, ssh, remoteScript);
+  const sshArgs = prepareSsh(plan, env, ssh, remoteScript, manageScript);
   const directory = mkdtempSync(join(tmpdir(), 'vps-launchpad-'));
   try {
     const commit = run('gh', ['api', '--hostname', 'github.com', '--method', 'GET',

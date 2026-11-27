@@ -171,6 +171,24 @@ services:
     ports:
       - "127.0.0.1:$host_port:$app_port"
 COMPOSE
+release_env=''
+if [[ -e $directory/app.env || -L $directory/app.env ]]; then
+  [[ -f $directory/app.env && ! -L $directory/app.env ]] || { echo "Expected a regular app.env file." >&2; exit 1; }
+  if [[ -s $directory/app.env ]]; then
+    release_env=$(mktemp "$directory/.app-release.XXXXXX.env")
+    install -m 0600 -- "$directory/app.env" "$release_env"
+    cat >> "$work/compose.yml" <<COMPOSE
+    env_file:
+      - path: "$release_env"
+        format: raw
+COMPOSE
+    if ! compose "$work/compose.yml" config --quiet >/dev/null 2>&1; then
+      rm -f -- "$release_env"
+      echo "Docker Compose could not load app.env in raw format. Use Docker Compose 2.30 or newer." >&2
+      exit 1
+    fi
+  fi
+fi
 if [[ -n $proxy_network ]]; then
   cat >> "$work/compose.yml" <<COMPOSE
     networks:
@@ -219,4 +237,7 @@ fi
 # Rename before deleting so a terminated cleanup cannot leave half a backup.
 clear_pending
 transaction=0
+for old_env in "$directory"/.app-release.*.env; do
+  if [[ -f $old_env && $old_env != "$release_env" ]]; then rm -f -- "$old_env"; fi
+done
 printf 'Deployed %s (%s) at https://%s\n' "$project" "$commit" "$domain"

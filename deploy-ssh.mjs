@@ -13,10 +13,14 @@ function sshArgs(host, port, username) {
   return ['-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-p', String(port), '-l', username, '--', host];
 }
 
+function keyPath(host, port) {
+  return join(homedir(), '.vps-launchpad', 'keys', digest(host + ':' + port).slice(0, 32));
+}
+
 function keyFor(host, port) {
   const directory = join(homedir(), '.vps-launchpad', 'keys');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const key = join(directory, digest(host + ':' + port).slice(0, 32));
+  const key = keyPath(host, port);
   if (!existsSync(key)) {
     const result = spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'vps-launchpad', '-f', key], {
       stdio: ['ignore', 'inherit', 'inherit']
@@ -27,11 +31,19 @@ function keyFor(host, port) {
   return key;
 }
 
-export function prepareSsh(plan, env, ssh, remoteScript) {
+export function savedSshArgs(plan, env) {
+  const { port } = plan.ssh;
+  const identity = keyPath(plan.vps, port);
+  if (!existsSync(identity)) return null;
+  return ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-i', identity,
+    ...sshArgs(plan.vps, port, user), plan.app + '-' + env.name];
+}
+
+export function prepareSsh(plan, env, ssh, remoteScript, manageScript) {
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
   const settings = [plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository].map(quote).join(' ');
-  const version = digest(remoteScript + '\n' + settings + '\n' + 'tls-header-v1');
+  const version = digest([remoteScript, manageScript, settings, 'management-v1'].join('\n'));
   const args = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-i', identity,
     ...sshArgs(plan.vps, ssh.port, user), project];
 
@@ -52,6 +64,8 @@ export function prepareSsh(plan, env, ssh, remoteScript) {
     const helper = '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
       + 'IFS= read -r request\n'
       + 'if [[ $request == ' + quote('probe ' + version) + ' ]]; then printf "launchpad-ready\\n"; exit 0; fi\n'
+      + 'case "$request" in info|env-list|env-merge|env-remove) exec bash -c '
+      + quote(manageScript) + ' launchpad-manage ' + settings + ' "$request";; esac\n'
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
       + 'read -r tls_email\n'
       + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'

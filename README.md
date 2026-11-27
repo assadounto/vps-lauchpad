@@ -91,3 +91,16 @@ vps-launchpad deploy --tls-email=you@example.com --accept-acme-terms
 ```
 
 Point the hostname to the VPS first and ensure the public HTTP challenge path on port 80 reaches Nginx. Launchpad installs Certbot when needed and uses its webroot challenge. The email is saved for that environment so a retry does not require flags again. Existing Caddy deployments continue to use Caddy.
+
+## Inspect deployments and manage app variables
+
+```sh
+vps-launchpad info
+vps-launchpad env
+```
+
+Select a saved project and environment. Info prints the saved plan and uses the saved SSH key to inspect server status, container names, and proxy route paths when the current server helper is installed. It never prints environment values. If live inspection is unavailable, the saved plan remains visible.
+
+Use env to add, import, or remove variables. Typed values are hidden. Values are stored on the VPS in the selected environment's root-only `app.env` file. Imports support single-line values. `PORT` and `NODE_ENV` are managed by Launchpad. Changes apply on the next deploy. Docker Compose 2.30 or newer is required for raw env files. Each deploy uses a snapshot of the saved values so a failed release can restore the previous configuration.
+
+On the first use, env can refresh the server helper with the existing administrator login. Info is read-only and will not upgrade the helper.
