@@ -112,3 +112,7 @@ Run `vps-launchpad setup` and answer Yes to GitHub Actions for the environment y
 The GitHub account needs permission to create environments and their secrets, write workflow files on the selected branch, and restrict each environment to that branch. GitHub plan and branch protection rules can affect availability, especially for private repositories. The VPS administrator may need to sign in once to register a dedicated Actions key. The local SSH host fingerprint already recorded by OpenSSH is used by the runner.
 
 Workflow setup failures leave the live release in place. Open the saved project with setup to retry. To disable an installed workflow or change its branch mapping, disable the previous workflow and review its environment in GitHub first. Turning off the preference in setup does not remove an installed workflow.
+
+### Edit a saved project
+
+Open `vps-launchpad setup`, choose your saved project, and pick Production or Development. You can change the branch, enable push-to-deploy, or update PostgreSQL, Redis, and Prisma preview settings without answering the original setup questions again. If push-to-deploy is already installed, manage that workflow in GitHub. Service selections are saved for the preview. Automatic database and Redis provisioning is pending.

@@ -296,21 +296,84 @@ async function wizard(mode, showFiles) {
     }
 
     if (mode === 'setup' && project.ready) {
-      showPlan(project.plan, showFiles);
-      if (!(await yes('Edit saved settings', 'n'))) {
-        for (const env of project.plan.environments) {
-          const running = project.releases?.[env.name];
-          if (env.actions && !project.actions?.[env.name] && running?.status === 'live'
-              && await yes('Finish GitHub Actions setup for ' + env.name, 'y')) {
-            await configureActions(env);
+      const plan = project.plan;
+      showPlan(plan, showFiles);
+
+      function saveSetting(env, name, value) {
+        env[name] = value;
+        project.answers[env.name + '.' + name] = value;
+      }
+
+      const options = [...plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain), 'Done'];
+      for (;;) {
+        section('Edit saved settings', 'Choose an environment. Changes are saved as you go.');
+        const target = await pick('Environment', options, 'Done');
+        if (target === 'Done') return;
+        const index = options.indexOf(target);
+        const env = plan.environments[index];
+
+        for (;;) {
+          const installed = project.actions?.[env.name];
+          section(env.name + ' settings', env.domain);
+          const choices = [
+            'Branch · ' + env.branch,
+            'Push-to-deploy · ' + (installed ? 'installed' : env.actions ? 'requested' : 'off'),
+            'Services · PostgreSQL ' + (env.postgres ? 'planned' : 'off') + ' · Redis ' + (env.redis ? 'planned' : 'off'),
+            'Back'
+          ];
+          const action = choices.indexOf(await pick('Change', choices, 'Back'));
+          if (action === 3) break;
+
+          if (action === 0) {
+            if (installed) {
+              console.log('  This branch has an installed GitHub workflow. Changing that branch mapping from Launchpad is not supported yet.');
+              continue;
+            }
+            connectGitHub();
+            const otherBranches = new Set(plan.environments.filter(item => item !== env).map(item => item.branch));
+            const branches = githubList('repos/' + plan.repository + '/branches?per_page=100', '.[].name')
+              .filter(branch => !otherBranches.has(branch));
+            const branch = await pick('Deploy branch', branches, env.branch,
+              'Branches already assigned to another environment are hidden.');
+            if (branch !== env.branch) {
+              saveSetting(env, 'branch', branch);
+              const release = project.releases?.[env.name];
+              if (release) release.status = 'branch changed; deploy required';
+              options[index] = env.name + ' · ' + branch + ' · ' + env.domain;
+              save();
+              console.log('  Branch saved. Run deploy to release the new branch.');
+            }
+          } else if (action === 1) {
+            if (installed) {
+              console.log('  Workflow: ' + installed.path);
+              console.log('  Manage the installed workflow in GitHub Actions.');
+              continue;
+            }
+            const enabled = await yes('Enable GitHub Actions', env.actions ? 'y' : 'n',
+              'Launchpad can install the workflow once this environment is live.');
+            saveSetting(env, 'actions', enabled);
+            save();
+            if (enabled && project.releases?.[env.name]?.status === 'live') {
+              if (await yes('Set up GitHub Actions now', 'y')) {
+                connectGitHub();
+                await configureActions(env);
+              }
+            } else if (enabled) {
+              console.log('  Saved. GitHub Actions setup will run after a successful deployment.');
+            }
+          } else {
+            const postgres = await yes('Include PostgreSQL in preview', env.postgres ? 'y' : 'n',
+              'Service provisioning is pending. Keep this off to deploy a standalone app.');
+            const redis = await yes('Include Redis in preview', env.redis ? 'y' : 'n');
+            const prisma = postgres && await yes('Plan Prisma migrations', env.prisma ? 'y' : 'n');
+            saveSetting(env, 'postgres', postgres);
+            saveSetting(env, 'redis', redis);
+            saveSetting(env, 'prisma', prisma);
+            save();
+            console.log('  Service options saved. No database or Redis container was started.');
           }
         }
-        return;
       }
-      project.defaults = project.answers;
-      project.answers = {};
-      project.ready = false;
-      save();
     }
 
     async function answer(key, askValue, valid = () => true) {
