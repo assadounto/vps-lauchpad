@@ -4,12 +4,14 @@ set -Eeuo pipefail
 project=$1
 key=$2
 helper=$3
+ci_key=${4:-}
 user=launchpad-deploy
 base=/usr/local/lib/vps-launchpad
 home=/var/lib/vps-launchpad/deploy-user
 
 [[ $project =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
 [[ $key =~ ^ssh-ed25519[[:space:]][a-zA-Z0-9+/=]+$ ]] || exit 1
+if [[ -n $ci_key && ! $ci_key =~ ^ssh-ed25519[[:space:]][a-zA-Z0-9+/=]+$ ]]; then exit 1; fi
 for tool in sudo visudo useradd getent flock; do
   command -v "$tool" >/dev/null || { echo "Server enrollment requires $tool." >&2; exit 1; }
 done
@@ -35,6 +37,10 @@ cat > "$work/dispatch" <<'DISPATCH'
 #!/usr/bin/env bash
 set -eu
 target=${SSH_ORIGINAL_COMMAND:-}
+if [[ $# == 1 ]]; then
+  [[ $target == "$1" && $target =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
+  exec sudo -n -- "/usr/local/lib/vps-launchpad/ci-$target"
+fi
 [[ $target =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
 exec sudo -n -- "/usr/local/lib/vps-launchpad/deploy-$target"
 DISPATCH
@@ -56,6 +62,22 @@ publish() {
 }
 publish "$work/dispatch" "$base/dispatch" 0755
 publish "$work/helper" "$path" 0755
+ci_path="$base/ci-$project"
+if [[ -n $ci_key || -f $ci_path ]]; then
+  cat > "$work/ci" <<'CI'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS= read -r commit
+IFS= read -r blank
+[[ $commit =~ ^[0-9a-f]{40}$ && -z $blank ]] || exit 1
+project=${0##*/ci-}
+{ printf '%s\n\n' "$commit"; cat; } | "/usr/local/lib/vps-launchpad/deploy-$project"
+CI
+  bash -n "$work/ci"
+  publish "$work/ci" "$ci_path" 0755
+  printf '%s ALL=(root) NOPASSWD: %s ""\n' "$user" "$ci_path" >> "$work/sudoers"
+  visudo -cf "$work/sudoers"
+fi
 publish "$work/sudoers" "$rule" 0440
 
 authorized="$home/.ssh/authorized_keys"
@@ -64,6 +86,12 @@ if [[ -f $authorized ]]; then cp -- "$authorized" "$work/authorized_keys"; fi
 touch "$work/authorized_keys"
 if ! grep -Fxq -- "$line" "$work/authorized_keys"; then
   printf '%s\n' "$line" >> "$work/authorized_keys"
+fi
+if [[ -n $ci_key ]]; then
+  prefix='restrict,command="/usr/local/lib/vps-launchpad/dispatch '"$project"'" '
+  awk -v prefix="$prefix" 'index($0, prefix) != 1' "$work/authorized_keys" > "$work/ci-keys"
+  printf '%s%s\n' "$prefix" "$ci_key" >> "$work/ci-keys"
+  mv -- "$work/ci-keys" "$work/authorized_keys"
 fi
 publish "$work/authorized_keys" "$authorized" 0644
 echo "Registered $project for $user."

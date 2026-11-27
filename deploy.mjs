@@ -9,8 +9,8 @@ const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url)
 
 const manageScript = readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8');
 
-export function enrollManagement(plan, env) {
-  return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript);
+export function enrollManagement(plan, env, ciPublicKey) {
+  return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript, ciPublicKey);
 }
 
 export function manage(plan, env, operation, payload = '', args = savedSshArgs(plan, env)) {

@@ -39,7 +39,7 @@ export function savedSshArgs(plan, env) {
     ...sshArgs(plan.vps, port, user), plan.app + '-' + env.name];
 }
 
-export function prepareSsh(plan, env, ssh, remoteScript, manageScript) {
+export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicKey) {
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
   const settings = [plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository].map(quote).join(' ');
@@ -56,7 +56,7 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript) {
     return result.status === 0 && result.stdout.split(/\r?\n/).includes('launchpad-ready');
   }
 
-  if (!probe()) {
+  if (ciPublicKey || !probe()) {
     console.log('Registering ' + project + ' on the VPS using ' + ssh.user + '. SSH or sudo may ask for your existing credentials.');
     const key = spawnSync('ssh-keygen', ['-y', '-f', identity], { encoding: 'utf8' });
     if (key.status !== 0) throw new Error('Could not read the Launchpad public key.');
@@ -71,7 +71,7 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript) {
       + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'
       + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email"\n';
     const command = (ssh.user === 'root' ? '' : 'sudo -- ') + 'bash -c '
-      + [enrollScript, 'launchpad-enroll', project, publicKey, helper].map(quote).join(' ');
+      + [enrollScript, 'launchpad-enroll', project, publicKey, helper, ciPublicKey ?? ''].map(quote).join(' ');
     const result = spawnSync('ssh', ['-tt', ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });
     if (result.status !== 0) throw new Error('VPS SSH enrollment failed. Check the saved administrator login and retry.');
     if (!probe()) throw new Error('The server did not accept the new deploy key. Check the SSH service and its authorized-key settings.');

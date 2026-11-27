@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
+import { enableActions } from './actions.mjs';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
 import { checkHttps, deploy, isTlsEmail, enrollManagement, manage } from './deploy.mjs';
 import { listProjects, saveProject } from './projects.mjs';
@@ -267,9 +268,45 @@ async function wizard(mode, showFiles) {
     }
     const save = () => { if (mode !== 'preview') saveProject(project); };
 
+    async function configureActions(env) {
+      if (!env.actions) return;
+      const plan = project.plan;
+      const signature = JSON.stringify([plan.repository, plan.app, plan.vps, plan.ssh.port, env.branch, env.domain, env.hostPort]);
+      const existing = project.actions?.[env.name];
+      if (existing?.signature === signature) return;
+      if (existing) {
+        console.log('GitHub Actions already exists for a previous configuration. Disable the old workflow and review its environment in GitHub before setting up another.');
+        return;
+      }
+      console.log('Setting up GitHub Actions for ' + env.branch + ' → ' + env.domain + '.');
+      prompt.close();
+      try {
+        const path = enableActions(plan, env);
+        project.actions ??= {};
+        project.actions[env.name] = { signature, path };
+        save();
+        console.log('GitHub Actions enabled: ' + path + '. Future pushes deploy this environment.');
+      } catch (error) {
+        console.error('GitHub Actions setup is pending: ' + error.message);
+        console.log('Your VPS deployment status is unchanged. Use setup to retry.');
+        process.exitCode = 1;
+      } finally {
+        prompt = openPrompt();
+      }
+    }
+
     if (mode === 'setup' && project.ready) {
       showPlan(project.plan, showFiles);
-      if (!(await yes('Edit saved settings', 'n'))) return;
+      if (!(await yes('Edit saved settings', 'n'))) {
+        for (const env of project.plan.environments) {
+          const running = project.releases?.[env.name];
+          if (env.actions && !project.actions?.[env.name] && running?.status === 'live'
+              && await yes('Finish GitHub Actions setup for ' + env.name, 'y')) {
+            await configureActions(env);
+          }
+        }
+        return;
+      }
       project.defaults = project.answers;
       project.answers = {};
       project.ready = false;
@@ -354,7 +391,9 @@ async function wizard(mode, showFiles) {
         const postgres = await flag(name + '.postgres', 'Include PostgreSQL in preview', 'n', 'Choose No for a standalone API. Database provisioning is not part of deploy yet.');
         const redis = await flag(name + '.redis', 'Include Redis in preview', 'n', 'Choose No unless you need Redis in the configuration preview.');
         const prisma = postgres && await flag(name + '.prisma', 'Plan Prisma migrations', 'n', 'Choose Yes only if your app uses Prisma. This records a release step in the preview.');
-        return { name, branch, domain, hostPort, postgres, redis, prisma };
+        const actions = mode !== 'preview' && await flag(name + '.actions', 'Enable GitHub Actions for this environment', 'n',
+          'After this environment is live, Launchpad can add a workflow and a dedicated key. Future pushes to this branch will deploy it.');
+        return { name, branch, domain, hostPort, postgres, redis, prisma, actions };
       }
 
       const production = await environment('production', branches, 'main');
@@ -404,6 +443,14 @@ async function wizard(mode, showFiles) {
     const plan = project.plan;
     showPlan(plan, showFiles);
     if (mode === 'setup') {
+      for (const env of plan.environments) {
+        if (!env.actions || project.actions?.[env.name]) continue;
+        if (project.releases?.[env.name]?.status === 'live') {
+          if (await yes('Set up GitHub Actions now for ' + env.name, 'y')) await configureActions(env);
+        } else {
+          console.log('GitHub Actions for ' + env.name + ' will be set up after its first successful deployment.');
+        }
+      }
       console.log('Project saved. Run vps-launchpad deploy when you are ready.');
       return;
     }
@@ -473,6 +520,7 @@ async function wizard(mode, showFiles) {
       if (await checkHttps(env.domain)) {
         release.status = 'live';
         save();
+        await configureActions(env);
       }
     } catch (error) {
       release.status = 'deployment incomplete';
@@ -562,7 +610,7 @@ function showPlan(plan, showFiles) {
     console.log('  Directory: ' + directory);
     console.log('  Compose project: ' + plan.app + '-' + env.name);
     console.log('  Caddy upstream: 127.0.0.1:' + env.hostPort);
-    console.log('  GitHub Actions environment: ' + env.name + ' (planned)');
+    console.log('  Push-to-deploy: ' + (env.actions ? 'Enabled in plan' : 'Off in plan'));
     if (env.prisma) console.log('  Release step: run prisma migrate deploy from the release image after PostgreSQL is healthy.');
     if (showFiles) {
       const appEnv = ['NODE_ENV=production', 'PORT=' + plan.appPort];
@@ -577,7 +625,7 @@ function showPlan(plan, showFiles) {
     }
   }
   console.log('\nPlanned CI/CD: mapped branch push → build release image → deploy over SSH → check HTTPS health.');
-  console.log('Use vps-launchpad deploy to apply a saved plan to a VPS with Docker Compose and host Caddy. GitHub Actions setup is pending.');
+  console.log('Use vps-launchpad deploy to apply a saved plan to a VPS with Docker Compose and host Caddy. You can enable GitHub Actions in setup.');
 }
 
 try {

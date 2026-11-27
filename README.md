@@ -66,7 +66,7 @@ Launchpad reuses a compatible host Caddy service, or a detected Caddy container 
 
 Host Caddy imports routes from `/etc/caddy/launchpad/`. For Docker Caddy, each managed route lives under `/etc/vps-launchpad/caddy/`, and Launchpad keeps a marked section in the bind-mounted Caddyfile in sync with those files. Launchpad preserves the rest of the Caddyfile, validates configuration before reloading, and checks public HTTPS from your computer.
 
-Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Database provisioning and GitHub Actions setup are pending.
+Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. Database provisioning is pending.
 
 ## What the preview assumes
 
@@ -104,3 +104,11 @@ Select a saved project and environment. Info prints the saved plan and uses the 
 Use env to add, import, or remove variables. **View full app.env** shows all saved names and values for the selected environment after you confirm. The values remain visible in terminal scrollback. This view shows the saved file, which can include changes waiting for the next deploy. Typed values are hidden. Values are stored on the VPS in the selected environment's root-only `app.env` file. Imports support single-line values. `PORT` and `NODE_ENV` are managed by Launchpad. Changes apply on the next deploy. Docker Compose 2.30 or newer is required for raw env files. Each deploy uses a snapshot of the saved values so a failed release can restore the previous configuration.
 
 On the first use, env can refresh the server helper with the existing administrator login. Info is read-only and will not upgrade the helper.
+
+## Enable GitHub Actions in setup
+
+Run `vps-launchpad setup` and answer Yes to GitHub Actions for the environment you want. Launchpad installs the workflow after a successful manual deployment, or offers to install it during setup if the environment is already live. Future pushes to the mapped branch deploy the exact pushed commit. The VPS must accept SSH connections from GitHub-hosted runners.
+
+The GitHub account needs permission to create environments and their secrets, write workflow files on the selected branch, and restrict each environment to that branch. GitHub plan and branch protection rules can affect availability, especially for private repositories. The VPS administrator may need to sign in once to register a dedicated Actions key. The local SSH host fingerprint already recorded by OpenSSH is used by the runner.
+
+Workflow setup failures leave the live release in place. Open the saved project with setup to retry. To disable an installed workflow or change its branch mapping, disable the previous workflow and review its environment in GitHub first. Turning off the preference in setup does not remove an installed workflow.
