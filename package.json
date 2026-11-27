@@ -1,6 +1,6 @@
 {
   "name": "vps-launchpad",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Guided VPS deployment preview for Node.js apps",
   "bin": {
@@ -10,6 +10,7 @@
     "node": ">=22"
   },
   "files": [
-    "launchpad.mjs"
+    "launchpad.mjs",
+    "dns.mjs"
   ]
 }

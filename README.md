@@ -19,7 +19,19 @@ The login command reuses your existing GitHub CLI connection or opens GitHub's b
 
 ## Preview one of your repositories
 
-The wizard reads repositories and branches using your existing `gh` login. Select the repository, enter the VPS address and app port, then choose a branch, domain, host port, and services for each environment. Omit `--show-files` to see the summary alone.
+The wizard reads repositories and branches using your existing `gh` login. Select the repository, enter the VPS address and app port, then choose a branch, domain, host port, and services for each environment. Omit `--show-files` to see the summary and DNS guidance without the deployment file previews.
+
+## Set up DNS during the wizard
+
+Enter the VPS public address and the domain for each environment. Launchpad prints the exact DNS records to enter at your DNS provider:
+
+| VPS address | Record |
+| --- | --- |
+| IPv4 address | A |
+| IPv6 address | AAAA |
+| Existing VPS hostname | CNAME for a subdomain |
+
+When you supply an IP, you can optionally use a CNAME from a development subdomain to the production hostname. Use A or AAAA at the zone apex. After saving your records, ask Launchpad to check DNS, retry later, or continue to the preview. Checks use your machine’s configured DNS resolver. DNS proxies, flattened CNAMEs, and cached answers can produce different results. DNS success does not verify HTTPS or change VPS settings.
 
 ## Run the demo
 
@@ -27,7 +39,7 @@ The wizard reads repositories and branches using your existing `gh` login. Selec
 vps-launchpad --demo --show-files
 ```
 
-The demo runs without GitHub login. It maps `main` to production and `dev` to development, with separate services, volumes, domains, and host ports.
+The demo shows the DNS records without making lookups and runs without GitHub login. It maps `main` to production and `dev` to development, with separate services, volumes, domains, and host ports.
 
 ## What the preview assumes
 

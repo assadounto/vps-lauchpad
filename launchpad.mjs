@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { isIP } from 'node:net';
+import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
@@ -74,15 +76,14 @@ async function wizard() {
 
   const yes = async (label, fallback = 'y') =>
     (await ask(label + ' (y/n)', fallback, value => /^[yn]$/i.test(value))).toLowerCase() === 'y';
-  const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
   try {
     const repos = githubList('user/repos?per_page=100&sort=updated', '.[].full_name');
     const repository = await pick('GitHub repository', repos);
     const branches = githubList('repos/' + repository + '/branches?per_page=100', '.[].name');
-    const vps = await ask('VPS host or IP for this preview', '', value =>
-      /^[a-z0-9][a-z0-9.-]*$/i.test(value) || /^[0-9a-f]*:[0-9a-f:]+$/i.test(value)
-    );
+    const vps = normalizeHostname(await ask('VPS public IP or existing DNS hostname', '', value =>
+      (isIP(value) !== 0 && !value.includes('%')) || isHostname(value)
+    ));
     const slug = repository.split('/')[1].toLowerCase().replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
     const app = await ask('App name', slug || 'node-api', value => /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(value));
@@ -93,9 +94,10 @@ async function wizard() {
     async function environment(name, candidates, preferred, previous) {
       console.log('\n' + name.toUpperCase());
       const branch = await pick('Branch', candidates, preferred);
-      const domain = (await ask('Domain', '', value =>
-        domainPattern.test(value) && value.toLowerCase() !== previous?.domain
-      )).toLowerCase();
+      const domain = normalizeHostname(await ask(
+        'App domain (different from the VPS hostname and other environments)', '', value =>
+          isHostname(value) && normalizeHostname(value) !== previous?.domain && normalizeHostname(value) !== vps
+      ));
       const hostPort = Number(await ask('Local VPS port for Caddy', name === 'production' ? '13000' : '13001', value =>
         /^\d+$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535 && Number(value) !== previous?.hostPort
       ));
@@ -110,7 +112,22 @@ async function wizard() {
     if (branches.length > 1 && await yes('Add a development environment')) {
       environments.push(await environment('development', branches.filter(branch => branch !== production.branch), 'dev', production));
     }
-    return { repository, vps, app, appPort, environments };
+    const plan = { repository, vps, app, appPort, environments };
+    const development = environments[1];
+    if (development && isIP(vps) && !production.domain.endsWith('.' + development.domain)
+        && await yes('Use a CNAME from development to production (development subdomains only)', 'n')) {
+      development.dnsAlias = production.domain;
+    }
+    const records = dnsRecords(plan);
+    showDns(records);
+    console.log('Check after saving the records. If DNS is pending, you can retry or continue to the preview.');
+    while (await yes('Check DNS now', 'n')) {
+      const results = await checkDns(records, vps);
+      results.forEach(result => console.log(result));
+      if (results.every(result => result.startsWith('OK:'))) break;
+      console.log('If you use a DNS proxy or flattened CNAME, its public answers may differ from the records you entered.');
+    }
+    return plan;
   } finally {
     prompt.close();
   }
@@ -123,7 +140,7 @@ const demo = {
   appPort: 3000,
   environments: [
     { name: 'production', branch: 'main', domain: 'api.example.com', hostPort: 13000, postgres: true, redis: true, prisma: true },
-    { name: 'development', branch: 'dev', domain: 'dev-api.example.com', hostPort: 13001, postgres: true, redis: true, prisma: true }
+    { name: 'development', branch: 'dev', domain: 'dev-api.example.com', dnsAlias: 'api.example.com', hostPort: 13001, postgres: true, redis: true, prisma: true }
   ]
 };
 
@@ -221,10 +238,12 @@ try {
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad login\n\n' +
-      '  --demo        Use a sample Node.js repo and two environments.\n' +
+      '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.');
   } else {
-    showPlan(args.includes('--demo') ? demo : await wizard(), args.includes('--show-files'));
+    const isDemo = args.includes('--demo');
+    if (isDemo) showDns(dnsRecords(demo));
+    showPlan(isDemo ? demo : await wizard(), args.includes('--show-files'));
   }
 } catch (error) {
   console.error('VPS Launchpad: ' + error.message);
