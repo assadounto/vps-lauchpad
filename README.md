@@ -1,140 +1,255 @@
 # VPS Launchpad
 
-Plan how a Node.js API will run on an Ubuntu VPS. Pick an existing GitHub repository and map its branches to production and, optionally, development. The preview shows Docker Compose services, Caddy routes, and the CI/CD steps for each environment.
+VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-## Install and connect GitHub
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.5**.
 
-Install Node.js 22 or newer and [GitHub CLI](https://cli.github.com/). From your local clone, update and install the command:
+## Table of contents
+
+1. [Requirements](#requirements)
+2. [Install and update](#install-and-update)
+3. [Command reference](#command-reference)
+4. [Set up a project](#set-up-a-project)
+5. [Configure DNS and HTTPS](#configure-dns-and-https)
+6. [Deploy and redeploy](#deploy-and-redeploy)
+7. [Application templates](#application-templates)
+8. [Manage environment variables](#manage-environment-variables)
+9. [PostgreSQL, Redis and Prisma](#postgresql-redis-and-prisma)
+10. [Inspect deployments and logs](#inspect-deployments-and-logs)
+11. [Enable GitHub Actions](#enable-github-actions)
+12. [Files and credentials](#files-and-credentials)
+13. [Troubleshooting](#troubleshooting)
+14. [Current scope and verification](#current-scope-and-verification)
+
+## Requirements
+
+| Where | Requirement |
+| --- | --- |
+| Your computer | Node.js 22+, npm, Git, GitHub CLI (`gh`), OpenSSH (`ssh` and `ssh-keygen`) |
+| GitHub | Access to read the repository and branch. Push access if you need to upload application changes. Automatic deployment requires additional permissions. |
+| VPS | An existing SSH administrator account with root or sudo access for enrollment. Supported automatic package setup uses Ubuntu or Debian repositories and systemd. |
+| Docker | A working Docker daemon and Compose v2. Use Compose **2.30 or newer** for runtime app variables and managed service URLs. The default Dockerfile uses BuildKit. |
+| Networking | Reachable SSH port and an app hostname you control. Public ports 80 and 443 need to reach the compatible web proxy for HTTPS. |
+| Application | A root Dockerfile or compatible npm app, listening on `0.0.0.0` and the assigned `PORT`, with a successful `GET /health` response. |
+
+## Install and update
+
+First install:
+
+```sh
+git clone https://github.com/assadounto/vps-lauchpad.git
+cd vps-lauchpad
+npm install -g .
+vps-launchpad --help
+```
+
+Update from the same folder:
 
 ```sh
 git pull --ff-only
 npm install -g .
-vps-launchpad login
-vps-launchpad --show-files
 ```
 
-For a fresh copy, run `git clone https://github.com/assadounto/vps-lauchpad.git` and `cd vps-lauchpad` first. If you prefer to run directly from the clone, use `node launchpad.mjs login` and `node launchpad.mjs --show-files`.
+Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your existing `gh` session and prompts if sign-in is needed. The commands can also run from the repo with `node launchpad.mjs`, for example `node launchpad.mjs setup`.
 
-The login command reuses your existing GitHub CLI connection or opens GitHub's browser authorization flow. The wizard also starts login when needed.
+## Command reference
 
-## Preview one of your repositories
-
-The wizard reads repositories and branches using your existing `gh` login. Select the repository, enter the VPS address and app port, then choose a branch, domain, host port, and services for each environment. Omit `--show-files` to see the summary and DNS guidance without the deployment file previews.
-
-## Set up DNS during the wizard
-
-Enter the VPS public address and the domain for each environment. Launchpad prints the exact DNS records to enter at your DNS provider:
-
-| VPS address | Record |
+| Command | Purpose |
 | --- | --- |
-| IPv4 address | A |
-| IPv6 address | AAAA |
-| Existing VPS hostname | CNAME for a subdomain |
+| `vps-launchpad login` | Connect or reuse GitHub CLI authentication. |
+| `vps-launchpad setup` | Create, resume, or edit a saved deployment plan. |
+| `vps-launchpad env` | Manage runtime and Docker build variables for one environment. |
+| `vps-launchpad deploy` | Deploy or update the selected environment from its saved branch. |
+| `vps-launchpad info` | Show the saved plan and inspect the VPS when the helper is available. |
+| `vps-launchpad logs` | Read the selected Docker container’s latest logs or follow them live. |
+| `vps-launchpad --show-files` | Run the unsaved preview wizard and print example Compose, environment, and Caddy configuration. |
+| `vps-launchpad --demo --show-files` | Print a sample plan without signing in or connecting to a VPS. |
+| `vps-launchpad --help` | List commands and flags. |
 
-When you supply an IP, you can optionally use a CNAME from a development subdomain to the production hostname. Use A or AAAA at the zone apex. After saving your records, ask Launchpad to check DNS, retry later, or continue to the preview. Checks use your machine’s configured DNS resolver. DNS proxies, flattened CNAMEs, and cached answers can produce different results. DNS success does not verify HTTPS or change VPS settings.
+`--show-files` also works with `setup` and `deploy`. Previews are examples; the files generated by a live deployment depend on the actual VPS, proxy and enabled services.
 
-## Run the demo
+## Set up a project
+
+1. Run `vps-launchpad setup` and choose **Set up a new project**.
+2. Select a GitHub repository. Search with `/text`, clear the filter with `!`, or enter `owner/repo` manually. Press Enter to accept the value in brackets.
+3. Enter the VPS IP or hostname, a short app name, and the container port. The app name is used in deployment paths and Docker Compose project names.
+4. Map a branch to production. Optionally map a different branch to development. Set a different public domain and VPS port for each environment.
+5. Choose services and whether to request GitHub Actions. Enter your existing VPS administrator username and SSH port. Launchpad prints the DNS records and offers a lookup.
+6. Run `vps-launchpad env` if your app needs variables, then `vps-launchpad deploy`.
+
+Example mappings for two environments on the same VPS:
+
+| Environment | Git branch | Public hostname | VPS loopback port | Container port |
+| --- | --- | --- | --- | --- |
+| Production | `main` | `api.example.com` | `13000` | `3000` |
+| Development | `dev` | `dev-api.example.com` | `13001` | `3000` |
+
+Projects can reuse a VPS and proxy. Give each environment a distinct app/project name where applicable, public hostname and VPS port. Containers in separate Compose projects can use the same internal port.
+
+### Reopen or edit setup
+
+Each completed answer is saved locally. To resume an unfinished setup, run `setup` again and choose the saved project. A completed project opens an edit menu for **Branch**, **Push-to-deploy**, and **Services**. The menu reuses the saved repo, SSH settings, domains, and ports. A branch with a Launchpad-installed workflow cannot be remapped through this menu.
+
+## Configure DNS and HTTPS
+
+| What the app hostname should point to | DNS record |
+| --- | --- |
+| VPS public IPv4 address | `A` |
+| VPS public IPv6 address | `AAAA` |
+| An existing hostname pointing to the VPS | `CNAME` for a subdomain |
+
+Enter only the hostname in Launchpad, for example `dev-api.example.com`. If your DNS provider appends the zone, use the relative name (`dev-api`) in its Name field. Use A or AAAA at the zone apex. An optional development CNAME can point to the production hostname while Caddy or Nginx continues to route the two hostnames to separate containers.
+
+Set records at your DNS provider, then use the wizard’s DNS check. Cached answers, DNS proxies, and flattened CNAMEs may differ from the underlying configuration. A DNS check alone does not verify HTTPS. Check for stale A and AAAA records that point to another server.
+
+| VPS proxy | Launchpad behavior |
+| --- | --- |
+| Host Nginx | Reuses the active systemd service if it includes `/etc/nginx/conf.d/*.conf`. Adds a separate route and validates Nginx before reload. |
+| Host Caddy | Reuses compatible host Caddy and imports saved site fragments. |
+| Docker Caddy | Reuses a compatible container with a host-mounted Caddyfile and usable Docker networking. Saves a route per app and updates a managed block in the mounted file. |
+| No web proxy | Can install and start host Caddy on supported Ubuntu or Debian systems if ports 80 and 443 are free. |
+| Conflicting or unsupported proxy | Stops and reports the detected service or port conflict. |
+
+Caddy normally handles its own HTTPS certificate. If Nginx needs a certificate, Launchpad asks for contact email and consent to the Let’s Encrypt agreement during `deploy`, then continues in the same run. Certbot’s webroot challenge must be reachable over public HTTP. An existing certificate at `/etc/letsencrypt/live/APP_DOMAIN/` can skip the prompt. The CLI also accepts `--tls-email=EMAIL --accept-acme-terms` together when you want to supply those choices up front.
+
+## Deploy and redeploy
 
 ```sh
-vps-launchpad --demo --show-files
-```
-
-The demo shows the DNS records without making lookups and runs without GitHub login. It maps `main` to production and `dev` to development, with separate services, volumes, domains, and host ports.
-
-## Save a project and deploy it
-
-```sh
-vps-launchpad setup
 vps-launchpad deploy
 ```
 
-The wizard shows examples for project, domain, and SSH settings. Press Enter to accept a value in brackets. In a selection menu, type `/text` to search, `!` to clear the search, and `>` or `<` to move between pages when available. Enter only the hostname for an app domain, for example `dev-api.example.com`.
+Select a saved project and environment. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
 
-Setup saves after each completed answer in `~/.vps-launchpad/projects`. Run setup again and pick the existing project to resume or edit it. Launchpad stores project settings and deployment status, while your GitHub login and SSH credentials remain with GitHub CLI and OpenSSH. Plain `vps-launchpad --show-files` is a preview without local project storage.
+On first use, Launchpad enrolls the `launchpad-deploy` account and verifies key-based SSH. Deployment builds the image, starts selected services, applies Prisma migrations if enabled, starts the app, checks `/health`, applies the proxy route, and checks public HTTPS. A new environment or an update to the server helper can require your administrator login again.
 
-### Deploy a standalone Node.js API
+To release a later commit, run `deploy` again. If app health or proxy configuration fails, Launchpad attempts to restore the previous Compose release and route. The next deployment checks for interrupted work and attempts recovery. Public HTTPS failure after the VPS has accepted the release can leave it running with HTTPS marked unverified. Database migrations are outside application rollback.
 
-```sh
-vps-launchpad deploy
+## Application templates
+
+### Express or Fastify
+
+Use a root `package.json` with `npm start`. For TypeScript, define `build` and point `start` at the generated server:
+
+```json
+{
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js"
+  }
+}
 ```
 
-Choose a saved project and one environment to deploy. Launchpad resolves the selected branch to a commit before downloading the source. Point its domain to the VPS before deploying. Launchpad downloads the selected branch using your local GitHub CLI session and sends the source over SSH. It builds the root Dockerfile if present or generates one for an npm app with a root `package.json` and `npm start`. The fallback Dockerfile installs npm dependencies (including dev dependencies), generates Prisma Client when the CLI is installed or a `prisma:generate` script exists, then runs `npm run build` if defined. It starts the image with `npm start`. The build uses a placeholder `DATABASE_URL` unless you explicitly provide a build URL. Runtime credentials are injected separately. Use a project Dockerfile for other package managers or custom builds. The app must listen on `0.0.0.0` and answer `GET /health` with a successful HTTP status.
+Bind the server to `0.0.0.0`, read the `PORT` variable, and implement an unauthenticated `GET /health` endpoint. For a database-backed app, a readiness check can also confirm required dependencies are usable.
 
-Provide an existing SSH administrator with root or sudo access. On the first deployment of an environment, Launchpad creates or reuses its dedicated `launchpad-deploy` account, registers that environment, and tests the deploy key. Subsequent deployments use key-only SSH. Enrollment may run again for new environments, configuration changes, or deployment helper updates. Your admin password is never saved. During deploy, Launchpad checks Docker and Compose and installs missing packages from the server's configured repositories on Ubuntu or Debian. Package availability depends on the distribution and the existing Docker installation.
+The default image uses Node.js 22, installs npm dependencies including dev dependencies, generates Prisma Client when the CLI is installed or a `prisma:generate` script is configured, then runs an optional `build` script and starts with `npm start`. A root Dockerfile takes precedence. Use one if your app requires pnpm, Yarn, Bun, an alternate runtime, or a custom build layout.
 
-Launchpad reuses a compatible host Caddy service, or a detected Caddy container using a host bind mount for its Caddyfile and host networking or an unambiguous user-defined bridge network. If there is no proxy and ports 80 and 443 are free, Launchpad installs and starts host Caddy. If a different proxy occupies those ports, it stops with a message.
+### Next.js
 
-Host Caddy imports routes from `/etc/caddy/launchpad/`. For Docker Caddy, each managed route lives under `/etc/vps-launchpad/caddy/`, and Launchpad keeps a marked section in the bind-mounted Caddyfile in sync with those files. Launchpad preserves the rest of the Caddyfile, validates configuration before reloading, and checks public HTTPS from your computer.
+For a standard npm project that runs as a Node server:
 
-Run deploy again to update a managed environment. Launchpad restores its previous Compose release if the new one fails its server health check or Caddy validation. After an interrupted deployment it checks for unfinished work and restores the previous state before retrying. Older deployments created before saved-plan management are left alone. A deployed project’s repository, domain and host port identify its VPS deployment. Use a new environment or handle those routing changes manually. 
-
-## What the preview assumes
-
-- A release image supplied through `APP_IMAGE` would start your Node app. The app must listen on `0.0.0.0` on the container port you select.
-- Caddy would run on the VPS host and route to a distinct loopback port for each environment. Check those ports and the domain DNS before applying the configuration.
-- Each environment would get its own `app.env` and, when applicable, `db.env` on the VPS. Replace the example password values before use. For Prisma, the release image needs the Prisma CLI and migration files.
-
-The CLI prints configuration and a proposed pipeline. VPS provisioning, deploy account setup, GitHub Actions workflow installation, and secret upload are pending. A dedicated GitHub App is not required to try it.
-
-## Deployment credentials
-
-Launchpad stores one dedicated SSH key per VPS address and port under `~/.vps-launchpad/keys`, with private key permissions restricted to your account. It installs only the public key on the VPS. The key is restricted to the Launchpad dispatcher, and the deploy user can run only the root-owned deployment helper for each environment registered by an administrator. The deploy account is not added to the Docker group. Keep the Mac and its Launchpad keys protected. The same saved VPS key is reused when enrolling another environment.
-
-## Deploy to a VPS that already runs Nginx
-
-Launchpad can reuse the host's active `nginx` systemd service when its configuration includes `/etc/nginx/conf.d/*.conf`. It puts each route in its own file and checks the complete Nginx configuration before reloading. Existing server blocks are preserved. IPv4 and IPv6 HTTP and HTTPS listeners are configured for the new hostname.
-
-Run `vps-launchpad deploy`. If the hostname needs a certificate, the wizard shows the Let's Encrypt subscriber agreement and asks for your consent and contact email, then continues the deployment. An existing certificate at `/etc/letsencrypt/live/APP_DOMAIN` needs neither prompt. The flags below are also available for pre-supplying your choice:
-
-```sh
-vps-launchpad deploy --tls-email=you@example.com --accept-acme-terms
+```json
+{
+  "scripts": {
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0"
+  }
+}
 ```
 
-Point the hostname to the VPS first and ensure the public HTTP challenge path on port 80 reaches Nginx. Launchpad installs Certbot when needed and uses its webroot challenge. The email is saved for that environment so a retry does not require flags again. Existing Caddy deployments continue to use Caddy.
+Add an App Router handler at `app/health/route.ts` (or `src/app/health/route.ts`):
 
-## Inspect deployments and manage app variables
-
-```sh
-vps-launchpad info
-vps-launchpad env
+```ts
+export function GET() {
+  return Response.json({ status: 'ok' });
+}
 ```
 
-Select a saved project and environment. Info prints the saved plan and uses the saved SSH key to inspect server status, container names, and proxy route paths when the current server helper is installed. It never prints environment values. If live inspection is unavailable, the saved plan remains visible.
+Select container port `3000` unless the project uses a different port. If the app generates pages by fetching data at build time, configure build variables and use data sources reachable from the build container. A service that Launchpad provisions in the same deploy starts **after** image build.
 
-Use env to add, import, or remove variables. **View full app.env** shows all saved names and values for the selected environment after you confirm. The values remain visible in terminal scrollback. This view shows the saved file, which can include changes waiting for the next deploy. Typed values are hidden. Values are stored on the VPS in the selected environment's root-only `app.env` file. Imports support single-line values. `PORT` and `NODE_ENV` are managed by Launchpad. Changes apply on the next deploy. Docker Compose 2.30 or newer is required for raw env files. Each deploy uses a snapshot of the saved values so a failed release can restore the previous configuration.
+## Manage environment variables
 
-On the first use, env can refresh the server helper with the existing administrator login. Info is read-only and will not upgrade the helper.
+Run `vps-launchpad env`, pick the project and environment, then choose a scope:
 
-## Enable GitHub Actions in setup
+| Scope | File on the VPS | When the values are available |
+| --- | --- | --- |
+| App runtime | `app.env` | In the running app after deployment. `NEXT_PUBLIC_*` is also supplied to the default image build. |
+| Docker build | `build.env` | During the default Docker build. These values override corresponding build-time values from `app.env`. Set a value in both scopes if it is required in both. |
 
-Run `vps-launchpad setup` and answer Yes to GitHub Actions for the environment you want. Launchpad installs the workflow after a successful manual deployment, or offers to install it during setup if the environment is already live. Future pushes to the mapped branch deploy the exact pushed commit. The VPS must accept SSH connections from GitHub-hosted runners.
+The menu lets you add or update a variable, remove one, import a local dotenv file, or view the entire selected file after confirming. Values are hidden in the normal menu. Revealing them prints them to terminal scrollback. **Import merges by variable name:** incoming keys replace matching keys, and other keys stay intact. Files support single-line values. The CLI manages `PORT` and `NODE_ENV`.
 
-The GitHub account needs permission to create environments and their secrets, write workflow files on the selected branch, and restrict each environment to that branch. GitHub plan and branch protection rules can affect availability, especially for private repositories. The VPS administrator may need to sign in once to register a dedicated Actions key. The local SSH host fingerprint already recorded by OpenSSH is used by the runner.
-
-Workflow setup failures leave the live release in place. Open the saved project with setup to retry. To disable an installed workflow or change its branch mapping, disable the previous workflow and review its environment in GitHub first. Turning off the preference in setup does not remove an installed workflow.
-
-### Edit a saved project
-
-Open `vps-launchpad setup`, choose your saved project, and pick Production or Development. You can change the branch, enable push-to-deploy, or update PostgreSQL, Redis, and Prisma preview settings without answering the original setup questions again. If push-to-deploy is already installed, manage that workflow in GitHub. Service selections are saved for the selected environment. The choices take effect on the next deploy.
+Changes apply on the next deploy. Launchpad sends build values through a BuildKit secret mount and bypasses the Docker build cache when build values are supplied. A custom Dockerfile must consume the secret ID `launchpad_build_env` in its build step. Treat all `NEXT_PUBLIC_*` variables as public because they can be embedded in browser JavaScript. Private build variables are visible to the build process, so avoid logging them or writing them into the build output.
 
 ## PostgreSQL, Redis and Prisma
 
-Open `vps-launchpad setup`, select a project and environment, then choose **Services**. Enable PostgreSQL for an isolated PostgreSQL 16 instance, or Redis for an authenticated Redis 7 instance. The next deploy starts each selected service with a persistent Docker volume. No database or Redis port is published on the VPS.
+Enable services in **Setup → saved project → environment → Services**, then deploy.
 
-Launchpad creates credentials on the VPS and injects `DATABASE_URL` and `REDIS_URL` into the new app release. The credentials are reused for subsequent deployments and are separate for each environment. If an app already uses an external URL configured in `app.env`, Launchpad stops and asks you to choose between the external service and the built-in one. Enabling a service does not copy data from an external server. Turning a service off stops its container on the next deploy and keeps its data volume.
+| Option | What is created or run |
+| --- | --- |
+| PostgreSQL | Private PostgreSQL 16 container with a persistent volume and autogenerated `DATABASE_URL`. |
+| Redis | Private, password-protected Redis 7 container with append-only persistence and autogenerated `REDIS_URL`. |
+| Prisma migrations | After managed PostgreSQL is ready, runs `prisma migrate deploy` from the release image before updating the app. Include the Prisma CLI, configuration or schema, and migration files. |
 
-Enable Prisma migrations only if your release image includes a working `./node_modules/.bin/prisma` CLI, its schema/configuration and migration files. Launchpad runs `prisma migrate deploy` after the services are healthy and before starting the new app. Restoring the previous app release does not undo database migrations. Use migrations compatible with the previous release when deploying to a live environment.
+Credentials and volumes are separate for each environment and reused on subsequent deploys. Database and Redis ports are not published on the VPS. If `app.env` already defines the URL for a managed service, deployment stops so you can choose which service you intend to use. To use an external server, leave that managed service off and configure its URL in **App runtime**.
 
-Managed service URLs require Docker Compose 2.30 or newer. If GitHub Actions is already installed, deploy once from the CLI after editing services so the server helper reflects the new settings. Preserve the VPS credential files alongside your database backups.
+Turning a service off stops its container on the next deployment and preserves its credentials and data volume. Turning it back on reuses them. Launchpad does not copy data from an external server. Back up the volumes and their VPS credential files separately. Use backward-compatible migrations when the previous app release may need to be restored.
 
-## View container logs
+## Inspect deployments and logs
 
-Run `vps-launchpad logs`, pick a saved project and environment, then select one of its Docker containers. View the last 100 lines by default, or enter a number from 1 to 1000. Choose live follow to stream new output until you press Ctrl+C. Stopped containers are listed too if Docker still retains them. The first use on an older VPS can offer to refresh its helper. Logs are read-only and may include values printed by the application.
+- **`vps-launchpad info`** shows saved repo, branch, ports, and last locally recorded release. When live SSH inspection is available, it also shows Compose and proxy paths, container status, VPS health, volume names, and variable names. It does not print values or rewrite the VPS helper. Actions deployments can advance the live container beyond the locally recorded commit.
+- **`vps-launchpad logs`** lists containers for the selected environment. Choose one for the latest 100 lines by default, or enter a count from 1 to 1000. Choose live follow and press Ctrl+C to stop. Logged values are whatever the app or service wrote.
+- **`vps-launchpad env`** shows saved variables, which may include unapplied changes. It does not inspect the running container’s secret values.
 
-For a TypeScript API, define `build` (for example `tsc`) and `start` (for example `node dist/server.js`) in `package.json`. Add `prisma:generate` if Prisma needs a custom schema argument. Include the Prisma CLI in your npm dependencies or dev dependencies. The default image retains it for deploy-time migrations.
+Older server helpers can require an administrator login to enable a new management command.
 
-## Build-time variables for Next.js
+## Enable GitHub Actions
 
-Run `vps-launchpad env`, pick the project and environment, then choose **App runtime** or **Docker build**. The default Dockerfile receives `NEXT_PUBLIC_*` values from app.env automatically. Values in build.env override them during the build and are not automatically injected into the running app. Choose Docker build for explicit build-only values such as an API URL required to generate static pages. If a build needs a database or API, use an endpoint reachable during Docker build. The managed database and Redis are prepared later in deployment.
+1. Open the saved project in `setup`, select an environment, then enable **Push-to-deploy**. You can also choose it while creating the project.
+2. If that environment is already recorded as live, setup offers to install the workflow. Otherwise, run one manual deploy and finish HTTPS first. Launchpad attempts setup after the deployment passes the HTTPS check.
+3. Launchpad creates a GitHub deployment environment restricted to the mapped branch, registers a dedicated VPS key, adds environment secrets, and writes a workflow into the selected branch.
+4. Future pushes to that branch deploy their exact commit. GitHub-hosted runners must be able to reach the VPS SSH port.
 
-Launchpad passes build variables through a BuildKit secret mount and rebuilds without Docker cache when values are supplied. A custom Dockerfile must consume the `launchpad_build_env` secret in its build step. The file contains single-line KEY=value entries. Next.js may embed public variables and any data fetched at build time into the generated site. Treat `NEXT_PUBLIC_*` as public.
+| GitHub item | Example for Griotiq development |
+| --- | --- |
+| Deployment environment | `launchpad-griotiq-backend-development` |
+| Allowed branch | `dev` |
+| Workflow | `.github/workflows/launchpad-griotiq-backend-development.yml` |
+| Environment secrets | `LAUNCHPAD_SSH_KEY`, `LAUNCHPAD_KNOWN_HOSTS` |
+
+A private personal repo needs owner access and a GitHub plan that supports private deployment environments. The account also needs permissions to write workflow files and configure branch rules and secrets. If you can push as a collaborator but GitHub returns `404` during setup, the owner may have to complete this part. A guided handoff between a repo owner and a separate VPS administrator is not currently implemented. Manual Deploy remains available.
+
+Use GitHub’s Actions settings to disable an installed workflow. Turning off a local preference does not remove the workflow or its secrets. If the workflow is already installed, deploy once from the CLI after changing services so the server helper receives the new settings.
+
+## Files and credentials
+
+| Path | What it contains |
+| --- | --- |
+| `~/.vps-launchpad/projects/` | Saved plans, setup answers and locally recorded deployment status. |
+| `~/.vps-launchpad/keys/` | Local SSH private keys, one per VPS host and port. |
+| `/opt/apps/<app>/<environment>/compose.yml` | Active Compose configuration for that environment. |
+| `/opt/apps/<app>/<environment>/app.env` and `build.env` | Runtime and build settings, stored on the VPS with restricted permissions. |
+| `/opt/apps/<app>/<environment>/postgres.env` and `redis.env` | Credentials for enabled managed services, if created. |
+| `/etc/nginx/conf.d/vps-launchpad-<app>-<environment>.conf` | Route for host Nginx. |
+| `/etc/caddy/launchpad/` or `/etc/vps-launchpad/caddy/` | Host Caddy or Docker Caddy route fragments, respectively. |
+| `/usr/local/lib/vps-launchpad/` | Server helpers installed during enrollment. |
+
+The first SSH connection uses your existing administrator login. OpenSSH may ask for a password or to verify an unfamiliar server fingerprint. Launchpad stores no administrator password. It installs the public deployment key on the VPS and reuses the local private key for later operations. The deploy account uses restricted server helpers and is not added to the Docker group.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Setup asks for the VPS address again | Open the saved project rather than creating a new one. An unfinished first setup resumes at the missing answer. Update Launchpad if an older edit left a completed project looking unfinished. |
+| SSH keeps asking for a password or says permission denied | Test the administrator login with OpenSSH. Verify username, port and key. A helper update can require a fresh admin session even after the deploy key was enrolled. |
+| `Ports 80 or 443 are occupied` | Read the listed Docker bindings or host listeners. Launchpad can reuse supported Caddy or Nginx configurations. Identify other proxy owners before making changes. |
+| `VPS port ... is already in use` | Pick a different loopback port during first setup. For an already registered environment, moving its port or hostname needs manual reconfiguration. |
+| Certbot fails or HTTPS is unverified | Check DNS, public port 80, the Nginx route and certificate logs. Validate the public endpoint with `curl -f https://YOUR_DOMAIN/health`. |
+| Image builds but app health fails | Verify `npm start`, `0.0.0.0`, the container port and `/health`. Use `logs` and review any rollback output from the deployment. |
+| Next.js build cannot find a variable or fetch data | Add the value in the appropriate build scope and confirm the data source is reachable during image build. A custom Dockerfile must mount the Launchpad build secret. |
+| `DATABASE_URL` or `REDIS_URL` already exists | Decide whether to use the external URL in `app.env` or the built-in service, then rerun deploy. |
+| GitHub Actions setup returns `404` | Check `gh api user --jq .login`, the repository owner or admin permissions, and private-environment plan support. If the workflow write is denied, check branch protection and workflow authorization. |
+
+## Current scope and verification
+
+The standalone Griotiq development deployment with PostgreSQL and Redis off was reported working by the project operator. The guide describes the implemented code paths for managed services, Next.js build variables, rollback, and GitHub Actions. Those paths still need end-to-end verification against the intended project and VPS.
+
+Launchpad currently assumes an existing VPS and a managed deployment per app and environment. It does not purchase servers, edit DNS records at the provider, manage offsite backups, or provide zero-downtime replacement. Deploy and inspect first on development when changing infrastructure, data services, or migrations.
