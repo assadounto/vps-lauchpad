@@ -48,40 +48,71 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
+function section(title, hint) {
+  console.log('\n' + title + '\n' + '─'.repeat(title.length));
+  if (hint) console.log('  ' + hint);
+}
+
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
+  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup' })[mode]);
+  console.log('Press Enter to keep the value shown in brackets.');
   const prompt = createInterface({ input: stdin, output: stdout });
   prompt.once('SIGINT', () => {
-    console.error('\nStopped. Completed setup answers are saved.');
+    console.error(mode === 'preview' ? '\nPreview stopped.' : '\nStopped. Run setup again to resume from your saved answers.');
     process.exit(130);
   });
 
-  async function ask(label, fallback, validate) {
+  async function ask(label, fallback, validate, { hint, error } = {}) {
+    const defaultValue = fallback != null && validate(String(fallback)) ? String(fallback) : '';
+    if (hint) console.log('  ' + hint);
     for (;;) {
-      const response = (await prompt.question(label + (fallback ? ' [' + fallback + ']' : '') + ': ')).trim();
-      const value = response || fallback || '';
+      const value = (await prompt.question('  ' + label + (defaultValue ? ' [' + defaultValue + ']' : '') + ': ')).trim() || defaultValue;
       if (validate(value)) return value;
-      console.log('Enter a valid value for ' + label.toLowerCase() + '.');
+      console.log('  ' + (typeof error === 'function' ? error(value) : error ?? 'Try again with one of the choices above.'));
     }
   }
 
-  async function pick(label, choices, preferred) {
-    if (choices.length === 0) throw new Error('No choices available for ' + label.toLowerCase() + '.');
-    choices.forEach((choice, index) => console.log('  ' + (index + 1) + '. ' + choice));
-    const index = choices.indexOf(preferred);
-    const number = await ask(label, String(index < 0 ? 1 : index + 1), value =>
-      /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= choices.length
-    );
-    return choices[Number(number) - 1];
+  async function pick(label, choices, preferred, hint) {
+    if (!choices.length) throw new Error('No choices for ' + label.toLowerCase() + '. Confirm the repository has a branch with a commit.');
+    if (hint) console.log('  ' + hint);
+    const pageSize = 10;
+    let filter = '';
+    let page = Math.max(0, Math.floor(choices.indexOf(preferred) / pageSize));
+    for (;;) {
+      const matches = choices.filter(choice => choice.toLowerCase().includes(filter));
+      const visible = matches.slice(page * pageSize, (page + 1) * pageSize);
+      if (!visible.length) console.log('  No matches. Type ! to show all choices.');
+      visible.forEach((choice, index) => console.log('    ' + (index + 1) + ') ' + choice));
+      const canNext = (page + 1) * pageSize < matches.length;
+      if (choices.length > pageSize || filter) {
+        console.log('  ' + (page > 0 ? '< previous · ' : '') + (canNext ? '> next · ' : '') + '/text search · ! show all');
+      }
+      const index = visible.indexOf(preferred);
+      const value = await ask(label, visible.length ? String(index < 0 ? 1 : index + 1) : '', input =>
+        (/^\d+$/.test(input) && Number(input) >= 1 && Number(input) <= visible.length)
+          || (input === '<' && page > 0) || (input === '>' && canNext) || input === '!'
+          || (input.startsWith('/') && input.slice(1).trim().length > 0),
+      { error: 'Choose an option by number, or type /text to search.' });
+      if (value === '>') page++;
+      else if (value === '<') page--;
+      else if (value === '!' || value.startsWith('/')) {
+        filter = value === '!' ? '' : value.slice(1).trim().toLowerCase();
+        page = 0;
+      } else return visible[Number(value) - 1];
+    }
   }
 
-  const yes = async (label, fallback = 'y') =>
-    (await ask(label + ' (y/n)', fallback, value => /^[yn]$/i.test(value))).toLowerCase() === 'y';
+  const yes = async (label, fallback = 'y', hint) =>
+    /^y/i.test(await ask(label + ' (y/n)', fallback, value => /^(y(es)?|n(o)?)$/i.test(value),
+      { hint, error: 'Type yes or no.' }));
 
   const projects = mode === 'preview' ? [] : listProjects();
-  const plans = projects.map((item, index) => {
+  const plans = projects.map(item => {
     const name = item.answers.repository ?? item.defaults?.repository ?? 'New project';
-    return (index + 1) + ' · ' + name + ' (' + (item.ready ? 'ready' : 'setup unfinished') + ')';
+    const app = item.answers.app ?? item.defaults?.app;
+    const target = item.answers.vps ?? item.defaults?.vps;
+    return [name, app, target, item.ready ? 'ready' : 'resume setup', item.id.slice(0, 8)].filter(Boolean).join(' · ');
   });
 
   try {
@@ -91,6 +122,7 @@ async function wizard(mode, showFiles) {
 
     let project = { answers: {}, releases: {} };
     if (mode !== 'preview' && projects.length) {
+      section('Saved projects');
       const choices = mode === 'setup' ? ['Set up a new project', ...plans] : plans;
       const selected = await pick(mode === 'setup' ? 'Create or open a project' : 'Project to deploy', choices);
       if (plans.includes(selected)) project = projects[plans.indexOf(selected)];
@@ -121,52 +153,79 @@ async function wizard(mode, showFiles) {
         console.log('Resuming setup. Saved answers will be reused.');
       }
 
+      section('GitHub repository', 'Select the repo containing the app you want to deploy.');
       const validRepo = value => /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(value);
       const repository = await answer('repository', async previous => {
         const repos = githubList('user/repos?per_page=100&sort=updated', '.[].full_name');
         const manual = 'Enter owner/repository manually';
-        const selected = await pick('GitHub repository', [...repos, manual], previous);
-        return selected === manual ? ask('Repository (owner/name)', previous, validRepo) : selected;
+        if (previous && !repos.includes(previous)) repos.unshift(previous);
+        const selected = await pick('Repository', [manual, ...repos], previous ?? repos[0],
+          'If you cannot find the repo, choose the manual entry and paste owner/repo.');
+        return selected === manual ? ask('Repository', previous, validRepo, { error: 'Use owner/repo, for example Chrissiku/griotiq-backend.' }) : selected;
       }, validRepo);
       const branches = githubList('repos/' + repository + '/branches?per_page=100', '.[].name');
+      section('Server and app', 'These settings are shared by your environments.');
       const validVps = value => (isIP(value) !== 0 && !value.includes('%')) || isHostname(value);
       const vps = await answer('vps', async previous =>
-        normalizeHostname(await ask('VPS public IP or existing DNS hostname', previous, validVps)), validVps);
+        normalizeHostname(await ask('VPS address', previous, validVps, {
+          hint: 'Copy the public IP or hostname from your VPS dashboard.',
+          error: 'Enter a public IPv4, IPv6, or hostname. Leave out https://, the SSH username, and port.'
+        })), validVps);
       const slug = repository.split('/')[1].toLowerCase().replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
       const validApp = value => /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(value);
-      const app = await answer('app', previous => ask('App name', previous ?? (slug || 'node-api'), validApp), validApp);
+      const app = await answer('app', previous => ask('App name', previous ?? (slug || 'node-api'), validApp, {
+        hint: 'Used for the deployment folder and Docker project name.',
+        error: 'Use 1–40 lowercase letters, numbers, and hyphens. Start and end with a letter or number.'
+      }), validApp);
       const validPort = value => Number.isInteger(Number(value)) && /^\d+$/.test(String(value))
         && Number(value) >= 1 && Number(value) <= 65535;
-      const port = (key, label, fallback, valid = validPort) => answer(key, async previous =>
-        Number(await ask(label, String(previous ?? fallback), valid)), valid);
-      const appPort = await port('appPort', 'Port inside the Node container', 3000);
-      const flag = (key, label, fallback) => answer(key, previous =>
-        yes(label, typeof previous === 'boolean' ? (previous ? 'y' : 'n') : fallback));
+      const port = (key, label, fallback, valid = validPort, details) => answer(key, async previous =>
+        Number(await ask(label, String(previous ?? fallback), valid, details ?? { error: 'Enter a whole port number from 1 to 65535.' })), valid);
+      const appPort = await port('appPort', 'Port inside the Node container', 3000, validPort, {
+        hint: 'Use the port your app listens on. Many Node apps use 3000.',
+        error: 'Enter a whole port number from 1 to 65535.'
+      });
+      const flag = (key, label, fallback, hint) => answer(key, previous =>
+        yes(label, typeof previous === 'boolean' ? (previous ? 'y' : 'n') : fallback, hint));
 
       async function environment(name, candidates, preferred, other) {
-        console.log('\n' + name.toUpperCase());
+        section(name === 'production' ? 'Production environment' : 'Development environment');
         const branch = await answer(name + '.branch', previous =>
-          pick('Branch', candidates, previous ?? preferred), value => candidates.includes(value));
+          pick('Branch', candidates, previous ?? preferred, 'Launchpad deploys the code from this branch.'), value => candidates.includes(value));
         const validDomain = value => isHostname(value) && normalizeHostname(value) !== other?.domain
           && normalizeHostname(value) !== vps;
+        const example = other
+          ? 'dev-' + other.domain
+          : 'api.' + (slug || 'my-app') + '.example';
         const domain = await answer(name + '.domain', async previous =>
-          normalizeHostname(await ask('App domain', previous, validDomain)), validDomain);
+          normalizeHostname(await ask('App domain', previous, validDomain, {
+            hint: 'Enter a hostname you control, for example ' + example + '. Leave out https://, ports, and paths.',
+            error: value => {
+              if (normalizeHostname(value) === other?.domain) return 'Production already uses that hostname. Choose a separate one for development.';
+              if (normalizeHostname(value) === vps) return 'Choose an app hostname different from the VPS address you entered.';
+              return 'Enter a hostname such as ' + example + '. Example hostnames are for guidance only.';
+            }
+          })), validDomain);
         const hostPort = await port(name + '.hostPort', 'Local VPS port for Caddy',
           name === 'production' ? 13000 : 13001, value =>
-            validPort(value) && Number(value) >= 1024 && Number(value) !== other?.hostPort);
-        const postgres = await flag(name + '.postgres', 'Include PostgreSQL in preview', 'n');
-        const redis = await flag(name + '.redis', 'Include Redis in preview', 'n');
-        const prisma = postgres && await flag(name + '.prisma', 'Plan Prisma migrations', 'n');
+            validPort(value) && Number(value) >= 1024 && Number(value) !== other?.hostPort, {
+            hint: 'Caddy connects to this port on the VPS. Each app and environment needs its own free port.',
+            error: 'Enter an unused port from 1024 to 65535' + (other ? ', different from production port ' + other.hostPort : '') + '.'
+          });
+        const postgres = await flag(name + '.postgres', 'Include PostgreSQL in preview', 'n', 'Choose No for a standalone API. Database provisioning is not part of deploy yet.');
+        const redis = await flag(name + '.redis', 'Include Redis in preview', 'n', 'Choose No unless you need Redis in the configuration preview.');
+        const prisma = postgres && await flag(name + '.prisma', 'Plan Prisma migrations', 'n', 'Choose Yes only if your app uses Prisma. This records a release step in the preview.');
         return { name, branch, domain, hostPort, postgres, redis, prisma };
       }
 
       const production = await environment('production', branches, 'main');
       const environments = [production];
-      if (branches.length > 1 && await flag('addDevelopment', 'Add a development environment', 'y')) {
+      if (branches.length > 1 && await flag('addDevelopment', 'Add a development environment', 'y', 'Use another branch and hostname to try changes separately from production.')) {
         const development = await environment('development', branches.filter(branch => branch !== production.branch), 'dev', production);
         if (isIP(vps) && !production.domain.endsWith('.' + development.domain)
-            && await flag('aliasDevelopment', 'Use a CNAME from development to production (development subdomains only)', 'n')) {
+            && await flag('aliasDevelopment', 'Point the development subdomain to the production hostname with a CNAME', 'n',
+              'No gives development its own DNS record for the VPS IP. Yes makes development DNS follow production.')) {
           development.dnsAlias = production.domain;
         }
         environments.push(development);
@@ -174,16 +233,22 @@ async function wizard(mode, showFiles) {
 
       const plan = { repository, vps, app, appPort, environments };
       if (mode !== 'preview') {
+        section('SSH connection', 'Use the same login you already use to connect to this VPS.');
         const validUser = value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value);
-        const user = await answer('ssh.user', previous => ask('Existing VPS SSH username', previous, validUser), validUser);
-        const sshPort = await port('ssh.port', 'SSH port', 22);
+        const user = await answer('ssh.user', previous => ask('SSH username', previous, validUser, {
+          hint: 'Enter just the username before @ in your SSH command, for example ubuntu for ssh ubuntu@your-vps.',
+          error: 'Enter just the SSH username, without @, the server address, or a password.'
+        }), validUser);
+        const sshPort = await port('ssh.port', 'SSH port', 22, validPort, {
+          hint: 'Keep 22 unless your VPS uses a custom SSH port.', error: 'Enter a whole SSH port number from 1 to 65535.'
+        });
         plan.ssh = { user, port: sshPort };
       }
 
       const records = dnsRecords(plan);
       showDns(records);
       if (!project.answers.dnsDone) {
-        while (await yes('Check DNS now', 'n')) {
+        while (await yes('Check DNS now', 'n', 'Choose Yes after saving the records with your DNS provider. You can return to this later.')) {
           const results = await checkDns(records, vps);
           results.forEach(result => console.log(result));
           if (results.every(result => result.startsWith('OK:'))) break;
@@ -211,7 +276,8 @@ async function wizard(mode, showFiles) {
       const status = release ? ' · ' + release.status : '';
       return env.name + ' · ' + env.branch + ' · ' + env.domain + status;
     });
-    const selected = await pick('Environment to deploy', labels, labels[1]);
+    section('Deploy target', 'Only the environment you select will be deployed.');
+    const selected = await pick('Environment', labels, labels[1]);
     const env = plan.environments[labels.indexOf(selected)];
     if (env.postgres || env.redis) {
       throw new Error('Deployment supports standalone Node apps. Edit this environment in setup to remove PostgreSQL and Redis.');
@@ -313,7 +379,7 @@ function compose(plan, env) {
 }
 
 function showPlan(plan, showFiles) {
-  console.log('\nVPS Launchpad | Deployment preview');
+  section('Deployment summary');
   console.log('Repository: ' + plan.repository);
   console.log('VPS: ' + plan.vps);
   console.log('Target: Ubuntu VPS with Docker Compose and host Caddy');

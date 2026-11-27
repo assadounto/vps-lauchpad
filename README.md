@@ -48,6 +48,8 @@ vps-launchpad setup
 vps-launchpad deploy
 ```
 
+The wizard shows examples for project, domain, and SSH settings. Press Enter to accept a value in brackets. In a selection menu, type `/text` to search, `!` to clear the search, and `>` or `<` to move between pages when available. Enter only the hostname for an app domain, for example `dev-api.example.com`.
+
 Setup saves after each completed answer in `~/.vps-launchpad/projects`. Run setup again and pick the existing project to resume or edit it. Launchpad stores project settings and deployment status, while your GitHub login and SSH credentials remain with GitHub CLI and OpenSSH. Plain `vps-launchpad --show-files` is a preview without local project storage.
 
 ### Deploy a standalone Node.js API

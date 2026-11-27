@@ -26,9 +26,13 @@ export function dnsRecords(plan) {
 }
 
 export function showDns(records) {
-  console.log('\nDNS setup');
+  console.log('\nDNS setup\n─────────');
   console.log('Open the DNS settings for each hostname and add these records with your provider’s default TTL.');
-  console.table(records.map(({ domain, type, value }) => ({ Name: domain, Type: type, Value: value })));
+  const nameWidth = Math.max(4, ...records.map(record => record.domain.length));
+  console.log('  ' + 'Name'.padEnd(nameWidth) + '  Type   Value');
+  for (const { domain, type, value } of records) {
+    console.log('  ' + domain.padEnd(nameWidth) + '  ' + type.padEnd(5) + '  ' + value);
+  }
   console.log('If your provider appends the zone name, enter only the part before the zone, or @ for the zone itself.');
   if (records.some(record => record.type === 'CNAME')) {
     console.log('Use CNAME on a subdomain. For a zone apex, enter the VPS public IP in the wizard to get an A or AAAA record.');
