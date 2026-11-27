@@ -28,6 +28,18 @@ export function manage(plan, env, operation, payload = '', args = savedSshArgs(p
   return operation === 'env-view' ? result.stdout : result.stdout.trimEnd();
 }
 
+export function showLogs(plan, env, container, tail, follow, args = savedSshArgs(plan, env)) {
+  if (!args) throw new Error('No saved SSH key for this VPS.');
+  if (!/^[a-f0-9]{12,64}$/.test(container) || !Number.isInteger(tail) || tail < 1 || tail > 1000) {
+    throw new Error('Invalid container or line count.');
+  }
+  const request = ['logs-read', container, tail, follow ? 1 : 0].join('\n') + '\n';
+  const result = spawnSync('ssh', args, { input: request, stdio: ['pipe', 'inherit', 'inherit'] });
+  if (result.error) throw result.error;
+  if (result.signal === 'SIGINT' || result.status === 130) return;
+  if (result.status !== 0) throw new Error('Unable to read the selected container logs. Check the message above.');
+}
+
 function run(command, args, options) {
   const result = spawnSync(command, args, options);
   if (result.error) throw new Error(command + ': ' + result.error.message);

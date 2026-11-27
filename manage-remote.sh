@@ -89,6 +89,36 @@ if [[ $operation == info ]]; then
   exit 0
 fi
 
+if [[ $operation == logs-list || $operation == logs-read ]]; then
+  # Only inspect containers for an existing, verified Launchpad environment.
+  [[ -f $owner && ! -L $owner ]] || exit 0
+  if [[ $operation == logs-list ]]; then
+    docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+      --format '{{printf "%s\t%s\t%s\t%s" .ID (.Label "com.docker.compose.service") .Names .Status}}'
+    exit 0
+  fi
+
+  IFS= read -r container
+  IFS= read -r lines
+  IFS= read -r follow
+  if [[ ! $container =~ ^[a-f0-9]{12,64}$ || ! $lines =~ ^[1-9][0-9]{0,3}$ ||
+        $lines -gt 1000 || ! $follow =~ ^[01]$ ]]; then
+    echo 'Invalid log request.' >&2
+    exit 1
+  fi
+  metadata=$(docker inspect --type container \
+    --format '{{.Id}} {{index .Config.Labels "com.docker.compose.project"}}' "$container") || exit 1
+  read -r full_id container_project <<< "$metadata"
+  if [[ $container_project != "$project" ]]; then
+    echo 'That container is outside the selected deployment.' >&2
+    exit 1
+  fi
+  if [[ $follow == 1 ]]; then
+    exec docker logs --tail "$lines" --follow "$full_id"
+  fi
+  exec docker logs --tail "$lines" "$full_id"
+fi
+
 if [[ $operation == env-view ]]; then
   if [[ -e $file || -L $file ]]; then
     [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; exit 1; }

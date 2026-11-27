@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
-import { checkHttps, deploy, isTlsEmail, enrollManagement, manage } from './deploy.mjs';
+import { checkHttps, deploy, isTlsEmail, enrollManagement, manage, showLogs } from './deploy.mjs';
 import { listProjects, saveProject } from './projects.mjs';
 import { readFileSync, statSync } from 'node:fs';
 import { Writable } from 'node:stream';
@@ -62,7 +62,7 @@ function section(title, hint) {
 
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables' })[mode]);
+  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs' })[mode]);
   console.log('Press Enter to keep the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -149,7 +149,7 @@ async function wizard(mode, showFiles) {
   });
 
   try {
-    if (['deploy', 'info', 'env'].includes(mode) && !projects.length) {
+    if (['deploy', 'info', 'env', 'logs'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
@@ -190,7 +190,7 @@ async function wizard(mode, showFiles) {
         console.log('  Starting a new project.');
       }
     }
-    if (mode === 'info' || mode === 'env') {
+    if (['info', 'env', 'logs'].includes(mode)) {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
       const plan = project.plan;
       section('Environment');
@@ -218,6 +218,40 @@ async function wizard(mode, showFiles) {
         } catch (error) {
           console.log('Unverified. ' + error.message);
         }
+        return;
+      }
+
+      if (mode === 'logs') {
+        let containers;
+        let sshOptions;
+        try {
+          containers = manage(plan, env, 'logs-list');
+        } catch {
+          console.log('The VPS log helper is unavailable. Enrollment may require your VPS admin login.');
+          if (!(await yes('Refresh the VPS helper and retry', 'n'))) return;
+          prompt.close();
+          sshOptions = enrollManagement(plan, env);
+          prompt = openPrompt();
+          containers = manage(plan, env, 'logs-list', '', sshOptions);
+        }
+        if (!containers) {
+          console.log('No containers found for this environment. Run vps-launchpad deploy first.');
+          return;
+        }
+
+        const entries = containers.split('\n').map(line => {
+          const [id, service, name, status] = line.split('\t');
+          return { id, label: [service, name, status].filter(Boolean).join(' · ') };
+        });
+        section('Containers', env.domain);
+        const selected = await pick('Container', entries.map(entry => entry.label));
+        const container = entries.find(entry => entry.label === selected);
+        const tail = await ask('Recent lines', '100', value =>
+          /^\d{1,4}$/.test(value) && Number(value) >= 1 && Number(value) <= 1000,
+        { error: 'Enter a whole number from 1 to 1000.' });
+        const follow = await yes('Follow live output', 'n', 'Press Ctrl+C to stop following.');
+        prompt.close();
+        showLogs(plan, env, container.id, Number(tail), follow, sshOptions);
         return;
       }
 
@@ -738,21 +772,21 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
-      '       vps-launchpad info | env\n' +
+      '       vps-launchpad info | env | logs\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, or env.');
+    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, or logs.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');

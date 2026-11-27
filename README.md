@@ -126,3 +126,7 @@ Launchpad creates credentials on the VPS and injects `DATABASE_URL` and `REDIS_U
 Enable Prisma migrations only if your release image includes a working `./node_modules/.bin/prisma` CLI, its schema/configuration and migration files. Launchpad runs `prisma migrate deploy` after the services are healthy and before starting the new app. Restoring the previous app release does not undo database migrations. Use migrations compatible with the previous release when deploying to a live environment.
 
 Managed service URLs require Docker Compose 2.30 or newer. If GitHub Actions is already installed, deploy once from the CLI after editing services so the server helper reflects the new settings. Preserve the VPS credential files alongside your database backups.
+
+## View container logs
+
+Run `vps-launchpad logs`, pick a saved project and environment, then select one of its Docker containers. View the last 100 lines by default, or enter a number from 1 to 1000. Choose live follow to stream new output until you press Ctrl+C. Stopped containers are listed too if Docker still retains them. The first use on an older VPS can offer to refresh its helper. Logs are read-only and may include values printed by the application.
