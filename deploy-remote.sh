@@ -139,22 +139,46 @@ done
 
 if [[ ! -f Dockerfile ]]; then
   [[ -f package.json ]] || { echo "A root package.json or Dockerfile is required." >&2; exit 1; }
+  echo "Generating the default Node Dockerfile (npm, Prisma generation when needed, optional build, npm start)."
   cat > "$work/Dockerfile" <<'DOCKERFILE'
 FROM node:22-bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssl \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-RUN if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
-      npm ci; \
-    else \
-      npm install; \
-    fi
+RUN node -e '\
+  const fs = require("node:fs"); \
+  const pkg = require("./package.json"); \
+  const otherLock = ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].some(file => fs.existsSync(file)); \
+  const npmLock = ["package-lock.json", "npm-shrinkwrap.json"].some(file => fs.existsSync(file)); \
+  if ((pkg.packageManager && !pkg.packageManager.startsWith("npm@")) || (otherLock && !npmLock)) { \
+    throw new Error("Launchpad defaults use npm. Add a Dockerfile for pnpm, Yarn, or Bun."); \
+  } \
+  if (!pkg.scripts?.start && !fs.existsSync("server.js")) { \
+    throw new Error("Add a start script to package.json that runs your server (for example, node dist/server.js)."); \
+  }'
+# This placeholder is only available during the build. Actual credentials are injected at runtime.
+RUN export DATABASE_URL='postgresql://build:build@127.0.0.1:5432/build' \
+    && if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
+         npm ci --include=dev; \
+       else \
+         npm install --include=dev; \
+       fi \
+    && if node -e 'process.exit(require("./package.json").scripts?.["prisma:generate"] ? 0 : 1)'; then \
+         npm run prisma:generate; \
+       elif [ -x ./node_modules/.bin/prisma ]; then \
+         ./node_modules/.bin/prisma generate; \
+       fi \
+    && npm run --if-present build
 ENV NODE_ENV=production
 USER node
 CMD ["npm", "start"]
 DOCKERFILE
-  if [[ ! -f .dockerignore ]]; then
-    printf '%s\n' 'node_modules' '.git' '.env' '.env.*' > .dockerignore
-  fi
+  # Dockerfile-specific ignore rules apply even when the project supplies .dockerignore.
+  if [[ -f .dockerignore ]]; then cp -- .dockerignore "$work/Dockerfile.dockerignore"; fi
+  printf '%s\n' '' 'node_modules' '**/node_modules' '.git' '**/.git' \
+    '.env' '.env.*' '**/.env' '**/.env.*' >> "$work/Dockerfile.dockerignore"
   docker build -f "$work/Dockerfile" -t "$image" .
 else
   docker build -t "$image" .
