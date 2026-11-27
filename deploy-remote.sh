@@ -38,7 +38,9 @@ transaction=0
 # __LAUNCHPAD_SERVER_HELPERS__
 
 compose() {
-  docker compose --project-name "$project" -f "$1" "\${@:2}"
+  local compose_file=$1
+  shift
+  docker compose --project-name "$project" -f "$compose_file" "$@"
 }
 
 clear_pending() {
