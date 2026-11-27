@@ -137,6 +137,25 @@ for file in Dockerfile Dockerfile.dockerignore .dockerignore; do
   fi
 done
 
+build_options=()
+build_values="$work/build.env"
+install -m 0600 /dev/null "$build_values"
+for source in "$directory/app.env" "$directory/build.env"; do
+  if [[ -e $source || -L $source ]]; then
+    [[ -f $source && ! -L $source ]] || { echo "Expected a regular environment file: $source." >&2; exit 1; }
+    if [[ $source == "$directory/app.env" ]]; then
+      grep -E '^NEXT_PUBLIC_[A-Za-z0-9_]*=' "$source" >> "$build_values" || [[ $? == 1 ]]
+    else
+      printf '\n' >> "$build_values"
+      cat -- "$source" >> "$build_values"
+    fi
+  fi
+done
+if [[ -s $build_values ]]; then
+  echo "Passing configured build variables through a Docker build secret."
+  build_options=(--no-cache --secret "id=launchpad_build_env,src=$build_values")
+fi
+
 if [[ ! -f Dockerfile ]]; then
   [[ -f package.json ]] || { echo "A root package.json or Dockerfile is required." >&2; exit 1; }
   echo "Generating the default Node Dockerfile (npm, Prisma generation when needed, optional build, npm start)."
@@ -158,8 +177,14 @@ RUN node -e '\
   if (!pkg.scripts?.start && !fs.existsSync("server.js")) { \
     throw new Error("Add a start script to package.json that runs your server (for example, node dist/server.js)."); \
   }'
-# This placeholder is only available during the build. Actual credentials are injected at runtime.
-RUN export DATABASE_URL='postgresql://build:build@127.0.0.1:5432/build' \
+# Mount selected build variables for this step. Do not copy the file into the image.
+RUN --mount=type=secret,id=launchpad_build_env \
+    export DATABASE_URL='postgresql://build:build@127.0.0.1:5432/build' \
+    && if [ -f /run/secrets/launchpad_build_env ]; then \
+         while IFS= read -r entry || [ -n "$entry" ]; do \
+           case "$entry" in *=*) export "$entry" ;; esac; \
+         done < /run/secrets/launchpad_build_env; \
+       fi \
     && if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
          npm ci --include=dev; \
        else \
@@ -179,9 +204,9 @@ DOCKERFILE
   if [[ -f .dockerignore ]]; then cp -- .dockerignore "$work/Dockerfile.dockerignore"; fi
   printf '%s\n' '' 'node_modules' '**/node_modules' '.git' '**/.git' \
     '.env' '.env.*' '**/.env' '**/.env.*' >> "$work/Dockerfile.dockerignore"
-  docker build -f "$work/Dockerfile" -t "$image" .
+  DOCKER_BUILDKIT=1 docker build "${build_options[@]}" -f "$work/Dockerfile" -t "$image" .
 else
-  docker build -t "$image" .
+  DOCKER_BUILDKIT=1 docker build "${build_options[@]}" -t "$image" .
 fi
 
 

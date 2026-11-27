@@ -1,6 +1,6 @@
 {
   "name": "vps-launchpad",
-  "version": "0.10.4",
+  "version": "0.10.5",
   "private": true,
   "description": "Guided VPS deployment preview for Node.js apps",
   "bin": {

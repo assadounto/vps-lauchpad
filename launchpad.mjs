@@ -255,9 +255,16 @@ async function wizard(mode, showFiles) {
         return;
       }
 
+      section('Variable scope');
+      const scope = await pick('When are these variables needed?', ['App runtime (app.env)', 'Docker build (build.env)'],
+        'App runtime (app.env)', 'NEXT_PUBLIC_* values in app.env are also passed to the build. Use build.env for build-only values.');
+      const buildScope = scope === 'Docker build (build.env)';
+      const fileName = buildScope ? 'build.env' : 'app.env';
+      const envPath = appEnvPath.replace(/app\.env$/, fileName);
+      const operationName = action => (buildScope ? 'build-env-' : 'env-') + action;
       let args;
       try {
-        manage(plan, env, 'env-list');
+        manage(plan, env, operationName('list'));
       } catch {
         if (!(await yes('Connect with your VPS administrator to enable env management', 'n'))) return;
         prompt.close();
@@ -267,26 +274,26 @@ async function wizard(mode, showFiles) {
 
       const validName = value => /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) && !['PORT', 'NODE_ENV'].includes(value);
       for (;;) {
-        section('App environment variables', appEnvPath);
-        const names = manage(plan, env, 'env-list', '', args);
-        console.log(names ? names.split('\n').map(name => '  ' + name + ' = [hidden]').join('\n') : '  No app variables saved.');
-        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'View full app.env', 'Remove a variable', 'Done']);
+        section(buildScope ? 'Build variables' : 'App environment variables', envPath);
+        const names = manage(plan, env, operationName('list'), '', args);
+        console.log(names ? names.split('\n').map(name => '  ' + name + ' = [hidden]').join('\n') : '  No variables saved.');
+        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'View full ' + fileName, 'Remove a variable', 'Done']);
         if (action === 'Done') return;
-        if (action === 'View full app.env') {
+        if (action === 'View full ' + fileName) {
           if (!(await yes('Show all saved values in this terminal', 'n',
             'Values will be visible in terminal scrollback.'))) continue;
           let contents;
           try {
-            contents = manage(plan, env, 'env-view', '', args);
+            contents = manage(plan, env, operationName('view'), '', args);
           } catch (error) {
             console.log('  ' + error.message);
             if (!(await yes('Refresh the VPS helper and retry', 'n'))) continue;
             prompt.close();
             args = enrollManagement(plan, env);
             prompt = openPrompt();
-            contents = manage(plan, env, 'env-view', '', args);
+            contents = manage(plan, env, operationName('view'), '', args);
           }
-          section(env.name + ' · app.env', appEnvPath);
+          section(env.name + ' · ' + fileName, envPath);
           if (!contents) {
             console.log('  No app variables saved.');
           } else {
@@ -299,7 +306,7 @@ async function wizard(mode, showFiles) {
         }
 
         const changes = [];
-        let operation = 'env-merge';
+        let operation = operationName('merge');
         if (action === 'Import a local .env file') {
           const path = await ask('Path to .env file', '', Boolean);
           const fileInfo = statSync(path);
@@ -315,7 +322,7 @@ async function wizard(mode, showFiles) {
           });
           if (action === 'Remove a variable') {
             if (!(await yes('Remove ' + name + ' from the saved file', 'n'))) continue;
-            operation = 'env-remove';
+            operation = operationName('remove');
             changes.push([name, '']);
           } else {
             changes.push([name, await secret('Value (hidden; Enter saves an empty value)')]);
@@ -328,7 +335,7 @@ async function wizard(mode, showFiles) {
           continue;
         }
 
-        const payload = changes.map(([key, value]) => operation === 'env-remove' ? key : key + '=' + value).join('\n') + '\n';
+        const payload = changes.map(([key, value]) => operation === operationName('remove') ? key : key + '=' + value).join('\n') + '\n';
         console.log(manage(plan, env, operation, payload, args));
       }
     }

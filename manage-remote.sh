@@ -11,6 +11,12 @@ project="$app-$environment"
 directory="/opt/apps/$app/$environment"
 file="$directory/app.env"
 owner="$directory/.launchpad-owner"
+case "$operation" in
+  build-env-list|build-env-view|build-env-merge|build-env-remove)
+    file="$directory/build.env"
+    operation=${operation#build-}
+    ;;
+esac
 
 [[ $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ && $environment =~ ^(production|development)$ ]] || exit 1
 expected=$(printf '%s\n' "$repository" "$domain" "$host_port")
@@ -86,6 +92,10 @@ if [[ $operation == info ]]; then
   else
     echo 'App env file      None'
   fi
+  if [[ -f $directory/build.env && ! -L $directory/build.env ]]; then
+    printf 'Build env file    %s/build.env\n' "$directory"
+    awk -F '=' '/^[A-Za-z_][A-Za-z0-9_]*=/{print "  " $1 " (hidden)"}' "$directory/build.env"
+  fi
   exit 0
 fi
 
@@ -121,7 +131,7 @@ fi
 
 if [[ $operation == env-view ]]; then
   if [[ -e $file || -L $file ]]; then
-    [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; exit 1; }
+    [[ -f $file && ! -L $file ]] || { echo "Expected a regular environment file." >&2; exit 1; }
     cat -- "$file"
   fi
   exit 0
@@ -146,7 +156,7 @@ else
   mv -T -- "$staging" "$directory"
 fi
 if [[ -e $file || -L $file ]]; then
-  [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; exit 1; }
+  [[ -f $file && ! -L $file ]] || { echo "Expected a regular environment file." >&2; exit 1; }
 fi
 
 umask 077
