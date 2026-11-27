@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
+import { checkHttps, deploy } from './deploy.mjs';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
@@ -46,7 +47,7 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-async function wizard() {
+async function wizard(deployMode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
   connectGitHub();
   const prompt = createInterface({ input: stdin, output: stdout });
@@ -126,6 +127,25 @@ async function wizard() {
       results.forEach(result => console.log(result));
       if (results.every(result => result.startsWith('OK:'))) break;
       console.log('If you use a DNS proxy or flattened CNAME, its public answers may differ from the records you entered.');
+    }
+    if (!deployMode) return plan;
+
+    showPlan(plan, showFiles);
+    const name = await pick('Environment to deploy now', environments.map(env => env.name), 'development');
+    const selected = environments.find(env => env.name === name);
+    if (selected.postgres || selected.redis) {
+      throw new Error('First deployment supports standalone Node apps. Rerun and answer No to PostgreSQL and Redis for this environment.');
+    }
+    const user = await ask('Existing VPS SSH username', '', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
+    const port = await ask('SSH port', '22', value => /^\d{1,5}$/.test(value) && Number(value) > 0 && Number(value) <= 65535);
+    console.log('Deploy ' + plan.repository + ' (' + selected.branch + ') to '
+      + user + '@' + plan.vps + ' at https://' + selected.domain + '.');
+    if (await yes('Build the app on the VPS and add its Caddy route', 'n')) {
+      prompt.close();
+      deploy(plan, selected, { user, port });
+      await checkHttps(selected.domain);
+    } else {
+      console.log('Deployment canceled.');
     }
     return plan;
   } finally {
@@ -226,24 +246,33 @@ function showPlan(plan, showFiles) {
     }
   }
   console.log('\nPlanned CI/CD: mapped branch push → build release image → deploy over SSH → check HTTPS health.');
-  console.log('Server setup, workflow installation, and credential upload are pending implementation.');
+  console.log('Use --deploy for a first deployment to a VPS with Docker Compose and host Caddy. GitHub Actions setup is pending.');
 }
 
 try {
   if (args.length === 1 && args[0] === 'login') {
     connectGitHub();
     console.log('GitHub connected. Run vps-launchpad to choose a repository.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files'].includes(arg))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy'].includes(arg))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
+      '       vps-launchpad --deploy [--show-files]\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.');
   } else {
     const isDemo = args.includes('--demo');
-    if (isDemo) showDns(dnsRecords(demo));
-    showPlan(isDemo ? demo : await wizard(), args.includes('--show-files'));
+    const deployMode = args.includes('--deploy');
+    const showFiles = args.includes('--show-files');
+    if (isDemo && deployMode) throw new Error('--demo and --deploy cannot be used together.');
+    if (isDemo) {
+      showDns(dnsRecords(demo));
+      showPlan(demo, showFiles);
+    } else {
+      const plan = await wizard(deployMode, showFiles);
+      if (!deployMode) showPlan(plan, showFiles);
+    }
   }
 } catch (error) {
   console.error('VPS Launchpad: ' + error.message);
