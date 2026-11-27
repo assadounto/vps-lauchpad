@@ -31,8 +31,7 @@ export function prepareSsh(plan, env, ssh, remoteScript) {
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
   const settings = [plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository].map(quote).join(' ');
-  const tlsEmail = quote(plan.tlsEmail ?? '');
-  const version = digest(remoteScript + '\n' + settings + '\n' + tlsEmail);
+  const version = digest(remoteScript + '\n' + settings + '\n' + 'tls-header-v1');
   const args = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-i', identity,
     ...sshArgs(plan.vps, ssh.port, user), project];
 
@@ -54,7 +53,9 @@ export function prepareSsh(plan, env, ssh, remoteScript) {
       + 'IFS= read -r request\n'
       + 'if [[ $request == ' + quote('probe ' + version) + ' ]]; then printf "launchpad-ready\\n"; exit 0; fi\n'
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
-      + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" ' + tlsEmail + '\n';
+      + 'read -r tls_email\n'
+      + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'
+      + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email"\n';
     const command = (ssh.user === 'root' ? '' : 'sudo -- ') + 'bash -c '
       + [enrollScript, 'launchpad-enroll', project, publicKey, helper].map(quote).join(' ');
     const result = spawnSync('ssh', ['-tt', ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });

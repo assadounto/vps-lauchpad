@@ -247,8 +247,8 @@ prepare_proxy() {
     prepare_nginx || return 1
     if [[ ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ]]; then
       if [[ -z $tls_email ]]; then
-        echo "Nginx needs a certificate for $domain. Retry with: vps-launchpad deploy --tls-email=YOUR_EMAIL --accept-acme-terms" >&2
-        return 1
+        echo "Nginx needs an HTTPS certificate for $domain." >&2
+        return 42
       fi
     fi
     return 0

@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
-import { checkHttps, deploy } from './deploy.mjs';
+import { checkHttps, deploy, isTlsEmail } from './deploy.mjs';
 import { listProjects, saveProject } from './projects.mjs';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
@@ -295,7 +295,8 @@ async function wizard(mode, showFiles) {
 
     connectGitHub();
     if (tlsEmail) {
-      project.plan.tlsEmail = tlsEmail;
+      project.plan.tlsEmails ??= {};
+      project.plan.tlsEmails[env.name] = tlsEmail;
       save();
     }
     prompt.close();
@@ -304,7 +305,34 @@ async function wizard(mode, showFiles) {
     project.releases[env.name] = release;
     save();
     try {
-      release.commit = deploy(plan, env, plan.ssh);
+      release.commit = await deploy(plan, env, plan.ssh, async () => {
+        const tlsPrompt = createInterface({ input: stdin, output: stdout });
+        try {
+          section('HTTPS certificate', 'Nginx needs a Let’s Encrypt certificate for ' + env.domain + '.');
+          console.log('  Subscriber agreement: https://letsencrypt.org/repository/');
+          const approve = (await tlsPrompt.question('  Do you accept the agreement and want Launchpad to request the certificate? (y/n) [n]: ')).trim();
+          if (!/^(y|yes)$/i.test(approve)) return null;
+          for (;;) {
+            const email = (await tlsPrompt.question('  Certificate contact email (leave blank to cancel): ')).trim();
+            if (!email) return null;
+            if (isTlsEmail(email)) {
+              project.plan.tlsEmails ??= {};
+              project.plan.tlsEmails[env.name] = email;
+              save();
+              return email;
+            }
+            console.log('  Enter an email address such as you@example.com.');
+          }
+        } finally {
+          tlsPrompt.close();
+        }
+      });
+      if (!release.commit) {
+        release.status = 'waiting for HTTPS approval';
+        save();
+        console.log('Deployment paused. Run vps-launchpad deploy when you are ready to set up HTTPS.');
+        return;
+      }
       release.status = 'VPS healthy, HTTPS unverified';
       save();
       if (await checkHttps(env.domain)) {
@@ -423,7 +451,7 @@ try {
     console.log('GitHub connected. Run vps-launchpad to choose a repository.');
   } else if (emailOptions.length > 1
       || Boolean(tlsEmail) !== acmeTerms
-      || (emailOptions.length && !/^[a-z0-9][a-z0-9.!_+%-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(tlsEmail))
+      || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
   } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {

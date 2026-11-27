@@ -10,11 +10,20 @@ const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url)
 function run(command, args, options) {
   const result = spawnSync(command, args, options);
   if (result.error) throw new Error(command + ': ' + result.error.message);
-  if (result.status !== 0) throw new Error(command + ' failed (' + (result.signal ?? result.status) + '). See the output above.');
+  if (result.status !== 0) {
+    const error = new Error(command + ' failed (' + (result.signal ?? result.status) + '). See the output above.');
+    error.exitStatus = result.status;
+    throw error;
+  }
   return result.stdout;
 }
 
-export function deploy(plan, env, ssh) {
+const emailWidth = 254;
+export function isTlsEmail(value) {
+  return typeof value === 'string' && value.length <= emailWidth && /^[a-z0-9][a-z0-9.!_+%-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(value);
+}
+
+export async function deploy(plan, env, ssh, requestCertificate) {
   const sshArgs = prepareSsh(plan, env, ssh, remoteScript);
   const directory = mkdtempSync(join(tmpdir(), 'vps-launchpad-'));
   try {
@@ -25,7 +34,8 @@ export function deploy(plan, env, ssh) {
     const archive = join(directory, 'source.tar.gz');
     const output = openSync(archive, 'wx', 0o600);
     try {
-      writeSync(output, commit + '\n');
+      const email = isTlsEmail(plan.tlsEmails?.[env.name]) ? plan.tlsEmails[env.name] : '';
+      writeSync(output, commit + '\n' + email.padEnd(emailWidth) + '\n');
       console.log('Downloading ' + plan.repository + ' at ' + env.branch + ' (' + commit.slice(0, 12) + ') using your GitHub session.');
       run('gh', ['api', '--hostname', 'github.com', 'repos/' + plan.repository + '/tarball/' + commit], {
         stdio: ['ignore', output, 'inherit']
@@ -33,13 +43,33 @@ export function deploy(plan, env, ssh) {
     } finally {
       closeSync(output);
     }
-    if (statSync(archive).size <= commit.length + 1) throw new Error('GitHub returned an empty source archive.');
+    if (statSync(archive).size <= commit.length + emailWidth + 2) {
+      throw new Error('GitHub returned an empty source archive.');
+    }
 
-    const input = openSync(archive, 'r');
+    function upload() {
+      const input = openSync(archive, 'r');
+      try {
+        run('ssh', sshArgs, { stdio: [input, 'inherit', 'inherit'] });
+      } finally {
+        closeSync(input);
+      }
+    }
     try {
-      run('ssh', sshArgs, { stdio: [input, 'inherit', 'inherit'] });
-    } finally {
-      closeSync(input);
+      upload();
+    } catch (error) {
+      if (error.exitStatus !== 42 || isTlsEmail(plan.tlsEmails?.[env.name])) throw error;
+      const email = await requestCertificate();
+      if (!email) return null;
+      if (!isTlsEmail(email)) throw new Error('Invalid certificate contact email.');
+      const file = openSync(archive, 'r+');
+      try {
+        writeSync(file, email.padEnd(emailWidth), commit.length + 1, 'utf8');
+      } finally {
+        closeSync(file);
+      }
+      console.log('Continuing the deployment with HTTPS certificate setup.');
+      upload();
     }
     return commit;
   } finally {

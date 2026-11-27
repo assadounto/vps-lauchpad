@@ -84,10 +84,10 @@ Launchpad stores one dedicated SSH key per VPS address and port under `~/.vps-la
 
 Launchpad can reuse the host's active `nginx` systemd service when its configuration includes `/etc/nginx/conf.d/*.conf`. It puts each route in its own file and checks the complete Nginx configuration before reloading. Existing server blocks are preserved. IPv4 and IPv6 HTTP and HTTPS listeners are configured for the new hostname.
 
-If the VPS already has a certificate at `/etc/letsencrypt/live/APP_DOMAIN`, run `vps-launchpad deploy`. Otherwise, review the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/) and run:
+Run `vps-launchpad deploy`. If the hostname needs a certificate, the wizard shows the Let's Encrypt subscriber agreement and asks for your consent and contact email, then continues the deployment. An existing certificate at `/etc/letsencrypt/live/APP_DOMAIN` needs neither prompt. The flags below are also available for pre-supplying your choice:
 
 ```sh
 vps-launchpad deploy --tls-email=you@example.com --accept-acme-terms
 ```
 
-Point the hostname to the VPS first and ensure the public HTTP challenge path on port 80 reaches Nginx. Launchpad installs Certbot when needed and uses its webroot challenge. The email is saved in the project so a retry does not require flags again. Existing Caddy deployments continue to use Caddy.
+Point the hostname to the VPS first and ensure the public HTTP challenge path on port 80 reaches Nginx. Launchpad installs Certbot when needed and uses its webroot challenge. The email is saved for that environment so a retry does not require flags again. Existing Caddy deployments continue to use Caddy.
