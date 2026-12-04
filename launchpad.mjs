@@ -109,7 +109,7 @@ async function wizard(mode, showFiles) {
         }
         function onClose() { finish(null); }
         function onLine(line) {
-          if (line === ':done') finish(lines.join('\n'));
+          if (line === ':done') finish(lines.length ? lines.join('\n') + '\n' : '');
           else lines.push(line);
         }
         prompt.on('line', onLine);
@@ -307,7 +307,7 @@ async function wizard(mode, showFiles) {
       const operationName = action => (buildScope ? 'build-env-' : 'env-') + action;
       let args;
       try {
-        manage(plan, env, 'env-format');
+        if (manage(plan, env, 'env-format') !== '3') throw new Error('VPS env helper needs an update.');
       } catch {
         if (!(await yes('Connect with your VPS administrator to enable env management', 'n'))) return;
         prompt.close();
@@ -315,102 +315,56 @@ async function wizard(mode, showFiles) {
         prompt = openPrompt();
       }
 
-      const validName = value => /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) && !['PORT', 'NODE_ENV'].includes(value);
       for (;;) {
         section(buildScope ? 'Build variables' : 'App environment variables', envPath);
-        const names = manage(plan, env, operationName('list'), '', args);
-        console.log(names ? names.split('\n').map(name => '  ' + name + ' = [hidden]').join('\n') : '  No variables saved.');
-        const action = await pick('Action', ['Add or update a variable', 'Import a local .env file', 'Paste .env contents', 'View full ' + fileName, 'Remove a variable', 'Done']);
+        const action = await pick('Action', ['Paste and replace ' + fileName, 'Replace from a local .env file', 'View full ' + fileName, 'Done'], 'Done');
         if (action === 'Done') return;
         if (action === 'View full ' + fileName) {
           if (!(await yes('Show all saved values in this terminal', 'n',
             'Values will be visible in terminal scrollback.'))) continue;
-          let contents;
-          try {
-            contents = manage(plan, env, operationName('view'), '', args);
-          } catch (error) {
-            console.log('  ' + error.message);
-            if (!(await yes('Refresh the VPS helper and retry', 'n'))) continue;
-            prompt.close();
-            args = enrollManagement(plan, env);
-            prompt = openPrompt();
-            contents = manage(plan, env, operationName('view'), '', args);
-          }
+          const contents = manage(plan, env, operationName('view'), '', args);
           section(env.name + ' · ' + fileName, envPath);
           if (!contents) {
-            console.log('  No app variables saved.');
+            console.log('  The saved file is empty.');
           } else {
-            // Display file contents without interpreting terminal control characters.
-            const decoded = contents.replace(/^([A-Za-z_][A-Za-z0-9_]*):([A-Za-z0-9+/=]+)$/gm,
-              (_, name, data) => name + '=' + JSON.stringify(Buffer.from(data, 'base64').toString('utf8')));
-            const visible = decoded.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g,
+            const visible = contents.replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]/g,
               character => '\\x' + character.charCodeAt(0).toString(16).padStart(2, '0'));
             stdout.write(visible + (visible.endsWith('\n') ? '' : '\n'));
           }
           continue;
         }
 
-        const changes = [];
-        let operation = operationName('merge');
-        if (action === 'Import a local .env file' || action === 'Paste .env contents') {
-          try {
-            let contents;
-            if (action === 'Paste .env contents') {
-              contents = await pasteEnv();
-              if (contents === null) return;
-            } else {
-              let path = await ask('Path to .env file', '', Boolean);
-              path = path.replace(/^(['"])(.*)\1$/, '$2');
-              if (path.startsWith('~/')) path = join(homedir(), path.slice(2));
-              const info = statSync(path);
-              if (!info.isFile() || info.size > 256 * 1024) throw new Error('Invalid file.');
-              contents = readFileSync(path, 'utf8');
-            }
-            if (Buffer.byteLength(contents) > 256 * 1024) throw new Error('Input too large.');
-            const parsed = Object.entries(parseEnv(contents));
-            const reserved = parsed.filter(([key]) => ['PORT', 'NODE_ENV'].includes(key));
-            if (reserved.length) console.log('  Skipped Launchpad-managed variables: ' + reserved.map(([key]) => key).join(', ') + '.');
-            changes.push(...parsed.filter(([key]) => !['PORT', 'NODE_ENV'].includes(key)));
-          } catch {
-            console.log('  Could not read the dotenv input. Use valid KEY=value entries and input no larger than 256 KB.');
-            continue;
-          }
-          if (!changes.length) {
-            console.log('  No app variables found. The saved file was not changed.');
-            continue;
-          }
-          const importMode = await pick('Save imported variables', ['Merge with saved variables', 'Replace the entire saved file', 'Cancel']);
-          if (importMode === 'Cancel') continue;
-          if (importMode === 'Replace the entire saved file') {
-            if (!(await yes('Replace all variables in ' + fileName, 'n',
-              'Variables missing from the input will be removed from the saved file.'))) continue;
-            operation = operationName('replace');
-          }
-        } else {
-          const name = await ask('Variable name', '', validName, {
-            error: 'Use letters, numbers, and underscores, starting with a letter or underscore. PORT and NODE_ENV are managed by Launchpad.'
-          });
-          if (action === 'Remove a variable') {
-            if (!(await yes('Remove ' + name + ' from the saved file', 'n'))) continue;
-            operation = operationName('remove');
-            changes.push([name, '']);
+        let original;
+        let variables;
+        try {
+          if (action === 'Paste and replace ' + fileName) {
+            const contents = await pasteEnv();
+            if (contents === null) return;
+            original = Buffer.from(contents, 'utf8');
           } else {
-            changes.push([name, await secret('Value (hidden; Enter saves an empty value)')]);
+            let path = await ask('Path to .env file', '', Boolean);
+            path = path.replace(/^(['"])(.*)\1$/, '$2');
+            if (path.startsWith('~/')) path = join(homedir(), path.slice(2));
+            const info = statSync(path);
+            if (!info.isFile() || info.size > 256 * 1024) throw new Error('Invalid file.');
+            original = readFileSync(path);
           }
-        }
-
-        const invalid = changes.find(([key, value]) => !validName(key) || value.includes('\0'));
-        if (invalid) {
-          console.log('A variable has an invalid name or contains a null byte. Nothing was uploaded.');
+          if (original.length > 256 * 1024 || original.includes(0)) throw new Error('Invalid input.');
+          variables = Object.entries(parseEnv(new TextDecoder('utf-8', { fatal: true }).decode(original)));
+        } catch {
+          console.log('  Could not read the dotenv input. Use a UTF-8 file no larger than 256 KB.');
           continue;
         }
+        const managed = variables.filter(([name]) => ['PORT', 'NODE_ENV'].includes(name));
+        if (managed.length) console.log('  PORT and NODE_ENV stay in the file if provided. Launchpad controls their effective values.');
+        const records = variables.filter(([name]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+          && !['PORT', 'NODE_ENV'].includes(name)).map(([name, value]) =>
+            /[\r\n]/.test(value) ? name + ':' + Buffer.from(value, 'utf8').toString('base64') : name + '=' + value);
+        if (!(await yes('Replace ' + fileName + ' for ' + env.name, 'n',
+          'The pasted or imported contents replace the saved file in full.'))) continue;
+        const payload = [original.toString('base64'), ...records].join('\n') + '\n';
+        console.log(manage(plan, env, operationName('source'), payload, args));
 
-        const payload = changes.map(([key, value]) => {
-          if (operation === operationName('remove')) return key;
-          if (/[\r\n]/.test(value)) return key + ':' + Buffer.from(value, 'utf8').toString('base64');
-          return key + '=' + value;
-        }).join('\n') + '\n';
-        console.log(manage(plan, env, operation, payload, args));
       }
     }
     const save = () => { if (mode !== 'preview') saveProject(project); };

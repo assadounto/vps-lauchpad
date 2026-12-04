@@ -41,6 +41,7 @@ transaction=0
 
 # __LAUNCHPAD_SERVER_HELPERS__
 # __LAUNCHPAD_PORT_CHECK__
+# __LAUNCHPAD_ENV_SOURCE__
 # __LAUNCHPAD_SERVICE_HELPERS__
 
 compose() {
@@ -146,10 +147,12 @@ for source in "$directory/app.env" "$directory/build.env"; do
   if [[ -e $source || -L $source ]]; then
     [[ -f $source && ! -L $source ]] || { echo "Expected a regular environment file: $source." >&2; exit 1; }
     if [[ $source == "$directory/app.env" ]]; then
-      grep -E '^NEXT_PUBLIC_[A-Za-z0-9_]*[:=]' "$source" >> "$build_values" || [[ $? == 1 ]]
+      install -m 0600 /dev/null "$work/public-env-source"
+      env_records "$source" > "$work/public-env-source"
+      grep -E '^NEXT_PUBLIC_[A-Za-z0-9_]*[:=]' "$work/public-env-source" >> "$build_values" || [[ $? == 1 ]]
     else
       printf '\n' >> "$build_values"
-      cat -- "$source" >> "$build_values"
+      env_records "$source" >> "$build_values"
     fi
   fi
 done

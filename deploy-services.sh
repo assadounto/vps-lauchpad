@@ -28,6 +28,10 @@ stage_app_env() {
   if [[ -e $file || -L $file ]]; then
     [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; return 1; }
   fi
+  local records="$work/app-env-records"
+  install -m 0600 /dev/null "$records"
+  env_records "$file" > "$records" || return 1
+  file=$records
   if [[ -s $file ]]; then
     if (( postgres )) && grep -q '^DATABASE_URL[:=]' "$file"; then
       echo "DATABASE_URL already exists in app.env. Remove it with vps-launchpad env to use built-in PostgreSQL, or leave PostgreSQL off to keep your external database." >&2

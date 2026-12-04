@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.8**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.9**.
 
 ## Table of contents
 
@@ -175,7 +175,7 @@ Run `vps-launchpad env`, pick the project and environment, then choose a scope:
 | App runtime  | `app.env`       | In the running app after deployment. `NEXT_PUBLIC_*` is also supplied to the default image build.                                                            |
 | Docker build | `build.env`     | During the default Docker build. These values override corresponding build-time values from `app.env`. Set a value in both scopes if it is required in both. |
 
-The menu lets you add or update a variable, remove one, import a local dotenv file, or view the entire selected file after confirming. Values are hidden in the normal menu. Revealing them prints them to terminal scrollback. **Import merges by variable name:** incoming keys replace matching keys, and other keys stay intact. Use **Paste .env contents** to paste directly, then enter `:done` on its own line. Paste and file imports accept quoted multiline values, including private keys. Choose **Merge** to update matching keys or **Replace** to remove saved keys absent from the input. Imports skip Launchpad-managed keys and warn when they do so. The CLI manages `PORT` and `NODE_ENV`.
+Choose **Paste and replace** or **Replace from a local .env file**. Paste with hidden input and type `:done` on its own line. File imports preserve the source bytes, including comments, blank lines, line endings and quote style. Terminal paste saves the lines entered. The source file is replaced only after confirmation. Launchpad keeps parsed deployment values separately, so the source is never rewritten by Docker formatting. `PORT` and `NODE_ENV` remain in the saved source if supplied, and Launchpad controls their effective values.
 
 Changes apply on the next deploy. Launchpad sends build values through a BuildKit secret mount and bypasses the Docker build cache when build values are supplied. A custom Dockerfile must consume the secret ID `launchpad_build_env` in its build step. Treat all `NEXT_PUBLIC_*` variables as public because they can be embedded in browser JavaScript. Private build variables are visible to the build process, so avoid logging them or writing them into the build output.
 

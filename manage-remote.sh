@@ -9,10 +9,11 @@ repository=$6
 operation=$7
 project="$app-$environment"
 directory="/opt/apps/$app/$environment"
+# __LAUNCHPAD_ENV_SOURCE__
 file="$directory/app.env"
 owner="$directory/.launchpad-owner"
 case "$operation" in
-  build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace)
+  build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace|build-env-source)
     file="$directory/build.env"
     operation=${operation#build-}
     ;;
@@ -29,7 +30,7 @@ fi
 
 list_names() {
   if [[ -f $file && ! -L $file ]]; then
-    awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print $1}' "$file" | sort -u
+    env_records "$file" | awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print $1}' | sort -u
   fi
 }
 
@@ -115,7 +116,7 @@ if [[ $operation == info ]]; then
   fi
   if [[ -f $directory/build.env && ! -L $directory/build.env ]]; then
     printf 'Build env file    %s/build.env\n' "$directory"
-    awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print "  " $1 " (hidden)"}' "$directory/build.env"
+    env_records "$directory/build.env" | awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print "  " $1 " (hidden)"}'
   fi
   exit 0
 fi
@@ -159,7 +160,7 @@ if [[ $operation == env-view ]]; then
 fi
 
 if [[ $operation == env-format ]]; then
-  printf '2\n'
+  printf '3\n'
   exit 0
 fi
 
@@ -168,7 +169,7 @@ if [[ $operation == env-list ]]; then
   exit 0
 fi
 
-[[ $operation == env-merge || $operation == env-remove || $operation == env-replace ]] || exit 1
+[[ $operation == env-merge || $operation == env-remove || $operation == env-replace || $operation == env-source ]] || exit 1
 exec 9>/run/lock/vps-launchpad.lock
 flock -n 9 || { echo "A Launchpad operation is running on the VPS. Try again when it finishes." >&2; exit 1; }
 
@@ -186,6 +187,34 @@ if [[ -e $file || -L $file ]]; then
 fi
 
 umask 077
+if [[ $operation == env-source ]]; then
+  source_tmp=$(mktemp "$directory/.env-source.XXXXXX")
+  index_tmp=$(mktemp "$directory/.env-index.XXXXXX")
+  trap 'rm -f -- "$source_tmp" "$index_tmp"' EXIT
+  IFS= read -r encoded
+  printf '%s' "$encoded" | base64 -d > "$source_tmp"
+  [[ $(wc -c < "$source_tmp") -le 262144 ]] || exit 1
+  checksum=$(sha256sum < "$source_tmp")
+  printf '%s\n' "${checksum%% *}" > "$index_tmp"
+  while IFS= read -r record; do
+    name=${record%%[:=]*}
+    [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $name != PORT && $name != NODE_ENV ]] || exit 1
+    case "$record" in
+      "$name="*) ;;
+      "$name:"*) printf '%s' "${record#*:}" | base64 -d >/dev/null || exit 1 ;;
+      *) exit 1 ;;
+    esac
+    printf '%s\n' "$record" >> "$index_tmp"
+  done
+  mv -fT -- "$index_tmp" "$(env_index "$file")"
+  mv -fT -- "$source_tmp" "$file"
+  printf 'Replaced %s. Run vps-launchpad deploy to apply the changes.\n' "$file"
+  exit 0
+fi
+if [[ -e $(env_index "$file") ]]; then
+  echo "This source file is managed by full replacement. Use the current vps-launchpad env command." >&2
+  exit 1
+fi
 next=$(mktemp "$directory/.app-env.XXXXXX")
 incoming=$(mktemp "$directory/.app-env-input.XXXXXX")
 trap 'rm -f -- "$next" "$incoming"' EXIT
