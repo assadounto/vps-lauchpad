@@ -659,6 +659,44 @@ async function wizard(mode, showFiles) {
       return;
     }
 
+    prompt.close();
+    let preflightArgs;
+    let portStatus;
+    try {
+      try {
+        portStatus = manage(plan, env, 'port-check', env.hostPort + '\n');
+      } catch {
+        preflightArgs = enrollManagement(plan, env);
+        portStatus = manage(plan, env, 'port-check', env.hostPort + '\n', preflightArgs);
+      }
+    } finally {
+      prompt = openPrompt();
+    }
+    let candidate = env.hostPort;
+    for (;;) {
+      if (portStatus === 'available') break;
+      if (portStatus !== 'occupied') throw new Error('Unexpected response while checking the VPS port.');
+      section('VPS port is busy', 'Port ' + candidate + ' is already in use. Enter a different loopback port, or 0 to cancel.');
+      candidate = Number(await ask('Replacement VPS port', '', value =>
+        value === '0' || (/^\d{4,5}$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535
+          && Number(value) !== candidate && plan.environments.every(item => item === env || item.hostPort !== Number(value))),
+      { error: 'Choose a different port from 1024 to 65535 that is not assigned to another environment, or enter 0.' }));
+      if (candidate === 0) {
+        console.log('Deployment canceled. The saved port is unchanged.');
+        return;
+      }
+      portStatus = manage(plan, env, 'port-check', candidate + '\n', preflightArgs);
+    }
+    if (candidate !== env.hostPort) {
+      const installed = project.actions?.[env.name];
+      const sameWorkflow = installed?.signature === actionsSignature(plan, env);
+      env.hostPort = candidate;
+      project.answers[env.name + '.hostPort'] = candidate;
+      if (sameWorkflow) installed.signature = actionsSignature(plan, env);
+      save();
+      console.log('Saved replacement VPS port ' + candidate + '. Continuing deployment.');
+    }
+
     connectGitHub();
     if (tlsEmail) {
       project.plan.tlsEmails ??= {};
@@ -709,6 +747,9 @@ async function wizard(mode, showFiles) {
     } catch (error) {
       release.status = 'deployment incomplete';
       save();
+      if (error.exitStatus === 43) {
+        throw new Error('The port became busy during deployment. Run deploy again to choose a replacement.');
+      }
       throw error;
     }
   } finally {

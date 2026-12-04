@@ -33,6 +33,22 @@ list_names() {
   fi
 }
 
+# __LAUNCHPAD_PORT_CHECK__
+
+if [[ $operation == port-check ]]; then
+  IFS= read -r candidate
+  [[ $candidate =~ ^[1-9][0-9]{3,4}$ && $candidate -ge 1024 && $candidate -le 65535 ]] || exit 1
+  if check_vps_port "$candidate"; then
+    echo available
+  elif [[ $? == 1 ]]; then
+    echo occupied
+  else
+    echo "Could not inspect VPS port bindings." >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 if [[ $operation == info ]]; then
   printf 'VPS directory     %s\n' "$directory"
   if [[ -f $directory/compose.yml ]]; then

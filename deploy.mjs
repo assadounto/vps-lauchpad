@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareSsh, savedSshArgs } from './deploy-ssh.mjs';
 
-const remoteScript = readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8')
+const portScript = readFileSync(new URL('./vps-ports.sh', import.meta.url), 'utf8');
+const withPortCheck = script => script.replace('# __LAUNCHPAD_PORT_CHECK__', () => portScript);
+const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
 
-const manageScript = readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8');
+const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8'));
 
 export function enrollManagement(plan, env, ciPublicKey) {
   return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript, ciPublicKey);

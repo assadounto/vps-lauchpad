@@ -40,6 +40,7 @@ image="$project:$commit-${work##*.}"
 transaction=0
 
 # __LAUNCHPAD_SERVER_HELPERS__
+# __LAUNCHPAD_PORT_CHECK__
 # __LAUNCHPAD_SERVICE_HELPERS__
 
 compose() {
@@ -105,10 +106,6 @@ else
     echo "The Caddy site or Docker project is already in use." >&2
     exit 1
   fi
-  if [[ -n $(ss -H -ltn "sport = :$host_port") ]]; then
-    echo "VPS port $host_port is already in use. Edit the port in setup." >&2
-    exit 1
-  fi
   owner_staging=$(mktemp -d "$(dirname "$directory")/.launchpad.XXXXXX")
   install -m 0644 "$work/owner" "$owner_staging/.launchpad-owner"
   mv -T -- "$owner_staging" "$directory"
@@ -121,12 +118,13 @@ if [[ -d $pending ]]; then
   fi
   rollback
 fi
-active_host_port=''
-if [[ -f $active ]]; then
-  active_host_port=$(sed -nE 's/^[[:space:]]*-[[:space:]]*"127\.0\.0\.1:([0-9]+):[0-9]+"[[:space:]]*$/\1/p' "$active")
-fi
-if [[ $host_port != "$active_host_port" && -n $(ss -H -ltn "sport = :$host_port") ]]; then
-  echo "VPS port $host_port is already in use. Choose another port in setup." >&2
+if check_vps_port "$host_port"; then
+  :
+elif [[ $? == 1 ]]; then
+  echo "VPS port $host_port is already in use. Choose another port in Launchpad." >&2
+  exit 43
+else
+  echo "Could not check VPS port $host_port." >&2
   exit 1
 fi
 
@@ -264,6 +262,16 @@ append_volumes >> "$work/compose.yml"
 if ! compose "$work/compose.yml" config --quiet >/dev/null 2>&1; then
   if [[ -n $release_env ]]; then rm -f -- "$release_env"; fi
   echo "Docker Compose rejected the generated configuration. App variables and managed services require Compose 2.30 or newer." >&2
+  exit 1
+fi
+
+if check_vps_port "$host_port"; then
+  :
+elif [[ $? == 1 ]]; then
+  echo "VPS port $host_port is already in use. Choose another port in Launchpad." >&2
+  exit 43
+else
+  echo "Could not check VPS port $host_port." >&2
   exit 1
 fi
 
