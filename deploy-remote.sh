@@ -110,8 +110,13 @@ if [[ -e $directory || -L $directory ]]; then
     echo "Existing deployment is outside saved-plan management: $directory." >&2
     exit 1
   fi
-  if [[ $(head -n 2 "$work/owner") != "$(head -n 2 "$directory/.launchpad-owner")" ]]; then
-    echo "The saved repository or domain differs from the registered deployment." >&2
+  if [[ $(head -n 1 "$directory/.launchpad-owner") != "$repository" ]]; then
+    echo "The saved repository differs from the registered deployment." >&2
+    exit 1
+  fi
+  registered_domain=$(sed -n '2p' "$directory/.launchpad-owner")
+  if [[ $registered_domain != "$domain" && -f $active && ! -d $pending ]]; then
+    echo "Cannot rename a running environment. Use its registered hostname: $registered_domain." >&2
     exit 1
   fi
 else
@@ -138,6 +143,14 @@ if [[ -d $pending ]]; then
     exit 1
   fi
   rollback
+fi
+if [[ -n ${registered_domain:-} && $registered_domain != "$domain" ]]; then
+  if [[ -e $active || -e $site || -L $site ]]; then
+    echo "Cannot rename an environment with an existing deployment or proxy route: $registered_domain." >&2
+    exit 1
+  fi
+  install -m 0644 "$work/owner" "$directory/.owner.next"
+  mv -fT -- "$directory/.owner.next" "$directory/.launchpad-owner"
 fi
 if check_vps_port "$host_port"; then
   :

@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
-import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
+import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns, resolveDeploymentDomain } from './dns.mjs';
 import { checkHttps, deploy, isTlsEmail, enrollManagement, manage, showLogs } from './deploy.mjs';
 import { deleteProject, listProjects, saveProject } from './projects.mjs';
 import { readFileSync, statSync } from 'node:fs';
@@ -667,6 +667,39 @@ async function wizard(mode, showFiles) {
     section('Deploy target', 'Only the environment you select will be deployed.');
     const selected = await pick('Environment', labels, labels[1]);
     const env = plan.environments[labels.indexOf(selected)];
+    let hostname = env.domain;
+    for (;;) {
+      const dns = await resolveDeploymentDomain(hostname);
+      if (dns.addresses.length) {
+        console.log('  DNS: ' + hostname + ' resolves to ' + dns.addresses.join(', '));
+        break;
+      }
+      section('DNS check', dns.missing ? 'No A or AAAA record found for ' + hostname + '.'
+        : 'DNS lookup failed for ' + hostname + '. Check your connection and try again.');
+      showDns(dnsRecords({ ...plan, environments: [{ ...env, domain: hostname }] }));
+      const next = await pick('How would you like to continue?', ['Retry DNS check', 'Correct the hostname', 'Cancel deployment'], 'Cancel deployment');
+      if (next === 'Cancel deployment') return;
+      if (next === 'Correct the hostname') {
+        if (project.releases?.[env.name]?.status === 'live' || project.actions?.[env.name]) {
+          console.log('  Launchpad cannot rename a live environment or an installed workflow. Restore DNS for the saved hostname.');
+          continue;
+        }
+        hostname = normalizeHostname(await ask('Correct public hostname', hostname,
+          value => isHostname(value) && normalizeHostname(value) !== plan.vps
+            && plan.environments.every(item => item === env || item.domain !== normalizeHostname(value)),
+          { error: 'Use a unique hostname, with no https:// or path.' }));
+      }
+    }
+    if (hostname !== env.domain) {
+      if (!(await yes('Save ' + hostname + ' as the deployment hostname', 'y'))) return;
+      const original = env.domain;
+      env.domain = hostname;
+      project.answers[env.name + '.domain'] = hostname;
+      for (const item of plan.environments) {
+        if (item.dnsAlias === original) item.dnsAlias = hostname;
+      }
+      save();
+    }
     console.log('Deploy ' + plan.repository + ' (' + env.branch + ') to '
       + plan.vps + ' at https://' + env.domain + '.');
     if (env.postgres || env.redis) {

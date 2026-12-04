@@ -22,7 +22,8 @@ esac
 [[ $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ && $environment =~ ^(production|development)$ ]] || exit 1
 expected=$(printf '%s\n' "$repository" "$domain")
 if [[ -e $directory || -L $directory ]]; then
-  if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 2 "$owner") != "$expected" ]]; then
+  if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 1 "$owner") != "$repository" ]] ||
+     [[ $operation != port-check && $(head -n 2 "$owner") != "$expected" ]]; then
     echo "VPS deployment settings do not match this saved plan." >&2
     exit 1
   fi

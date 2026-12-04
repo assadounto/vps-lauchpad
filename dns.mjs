@@ -82,3 +82,12 @@ export async function checkDns(records, vps) {
     }
   }));
 }
+
+export async function resolveDeploymentDomain(domain) {
+  const resolver = new Resolver({ timeout: 2500, tries: 2 });
+  const answers = await Promise.allSettled([resolver.resolve4(domain), resolver.resolve6(domain)]);
+  const addresses = answers.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+  if (addresses.length) return { addresses };
+  const missing = answers.every(result => result.status === 'rejected' && ['ENODATA', 'ENOTFOUND'].includes(result.reason.code));
+  return { addresses, missing };
+}

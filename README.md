@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.10**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.11**.
 
 ## Table of contents
 
@@ -118,7 +118,7 @@ Caddy normally handles its own HTTPS certificate. If Nginx needs a certificate, 
 vps-launchpad deploy
 ```
 
-Select a saved project and environment. Before the build, Launchpad checks whether the saved VPS loopback port is free or already assigned to this app. If another service owns it, you can choose and save a replacement in the deploy wizard or cancel. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
+Select a saved project and environment. Launchpad checks that its hostname resolves before deployment. If it does not, fix DNS and retry, correct a hostname on a first deployment, or cancel. Before the build, Launchpad checks whether the saved VPS loopback port is free or already assigned to this app. If another service owns it, you can choose and save a replacement in the deploy wizard or cancel. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
 
 On first use, Launchpad enrolls the `launchpad-deploy` account and verifies key-based SSH. Deployment builds the image, starts selected services, applies Prisma migrations if enabled, starts the app, checks `/health`, applies the proxy route, and checks public HTTPS. A new environment or an update to the server helper can require your administrator login again.
 

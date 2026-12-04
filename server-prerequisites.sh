@@ -159,7 +159,10 @@ reload_nginx() {
     echo "Nginx did not load $site. Check its conf.d include." >&2
     return 1
   fi
-  systemctl reload nginx
+  if ! systemctl reload nginx; then
+    echo "Nginx config passed validation, but systemd could not reload it. Trying Nginx's reload command." >&2
+    nginx -s reload || { echo "Nginx reload failed. Inspect the nginx service and its error log on the VPS." >&2; return 1; }
+  fi
 }
 
 write_nginx_site() {
