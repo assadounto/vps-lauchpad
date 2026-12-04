@@ -38,6 +38,7 @@ flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it fi
 work=$(mktemp -d)
 image="$project:$commit-${work##*.}"
 transaction=0
+phase='VPS prerequisites'
 
 # __LAUNCHPAD_SERVER_HELPERS__
 # __LAUNCHPAD_PORT_CHECK__
@@ -58,6 +59,7 @@ clear_pending() {
 }
 
 rollback() {
+  local route_removed=0
   echo "Recovering the previous state for $project."
   if [[ -f $pending/previous.yml ]]; then
     install -m 0600 -- "$pending/previous.yml" "$directory/compose.restore" &&
@@ -70,15 +72,25 @@ rollback() {
     cp -- "$pending/previous.caddy" "$site" || return 1
   elif [[ -f $site ]]; then
     rm -f -- "$site" || return 1
+    route_removed=1
   fi
-  write_proxy_config || return 1
+  if [[ -f $pending/previous.caddy || -f $pending/proxy-touched || $route_removed == 1 ]]; then
+    write_proxy_config || { echo "Rollback failed while validating or reloading the proxy." >&2; return 1; }
+  fi
   clear_pending || return 1
 }
 
 cleanup() {
   status=$?
+  if (( status != 0 && status != 42 && status != 43 )); then
+    printf '[%s] Deployment failed during %s (exit %s).\n' "$(date -u +%FT%TZ)" "$phase" "$status" >&2
+  fi
   if (( status != 0 && transaction )) && [[ -d $pending ]]; then
-    rollback || echo "Automatic recovery did not finish. The next deployment will retry recovery." >&2
+    if rollback; then
+      echo "Rollback completed."
+    else
+      echo "Rollback incomplete. The next deployment will retry recovery."
+    fi
   fi
   rm -rf -- "$work"
 }
@@ -112,6 +124,14 @@ else
   mv -T -- "$owner_staging" "$directory"
 fi
 
+log="$directory/deploy.log"
+[[ ! -L $log ]] || { echo "Invalid deployment log path." >&2; exit 1; }
+if [[ -f $log ]]; then mv -fT -- "$log" "$directory/deploy.previous.log"; fi
+install -m 0600 /dev/null "$log"
+exec > >(tee -a -- "$log" 9>&-) 2>&1
+printf '[%s] Deploying %s at %s\n' "$(date -u +%FT%TZ)" "$project" "$commit"
+
+phase='interrupted deployment recovery'
 if [[ -d $pending ]]; then
   if [[ -f $pending/proxy ]] && [[ $(cat "$pending/proxy") != "$config" ]]; then
     echo "The VPS proxy changed since the unfinished deployment. Restore the original proxy configuration before retrying." >&2
@@ -129,6 +149,7 @@ else
   exit 1
 fi
 
+phase='source extraction and image build'
 chmod 0711 "$work"
 install -d -o launchpad-deploy -m 0755 "$work/source"
 runuser -u launchpad-deploy -- tar -xzf - -C "$work/source" \
@@ -220,6 +241,7 @@ else
 fi
 
 
+phase='Compose configuration'
 mkdir -- "$work/transaction"
 printf '%s\n' "$config" > "$work/transaction/proxy"
 if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
@@ -293,7 +315,9 @@ mv -T -- "$staging" "$pending"
 install -m 0600 "$work/compose.yml" "$directory/compose.next"
 mv -f -- "$directory/compose.next" "$active"
 
+phase='managed services and Prisma migrations'
 start_services
+phase='application startup and health check'
 compose "$active" up -d --remove-orphans
 healthy=0
 for ((attempt=1; attempt<=15; attempt++)); do
@@ -309,6 +333,8 @@ if (( ! healthy )); then
   exit 1
 fi
 
+phase='proxy routing and TLS'
+touch "$pending/proxy-touched"
 if [[ $proxy_kind == nginx ]]; then
   finish_nginx_site
 else

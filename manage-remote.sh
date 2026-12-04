@@ -121,6 +121,13 @@ if [[ $operation == info ]]; then
   exit 0
 fi
 
+if [[ $operation == deploy-log ]]; then
+  if [[ -f $owner && ! -L $owner && -f $directory/deploy.log && ! -L $directory/deploy.log ]]; then
+    tail -n 200 -- "$directory/deploy.log" | tail -c 131072
+  fi
+  exit 0
+fi
+
 if [[ $operation == logs-list || $operation == logs-read ]]; then
   # Only inspect containers for an existing, verified Launchpad environment.
   [[ -f $owner && ! -L $owner ]] || exit 0

@@ -111,8 +111,44 @@ start_services() {
     compose "$active" up -d --wait --wait-timeout 120 "${services[@]}" || return 1
   fi
   if (( prisma )); then
+    phase="Prisma migrations"
     echo "Applying Prisma migrations with the release image."
-    compose "$active" run --no-deps --rm --entrypoint ./node_modules/.bin/prisma app migrate deploy || return 1
+    compose "$active" run -T --no-deps --rm --entrypoint node app -e '
+      const { spawnSync } = require("node:child_process");
+      const { existsSync, readFileSync } = require("node:fs");
+      const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+      const prisma = "./node_modules/.bin/prisma";
+      const options = { env: { ...process.env, CI: "true" } };
+      function run(command, args) {
+        const result = spawnSync(command, args, { ...options, stdio: "inherit" });
+        if (result.error) console.error(result.error.message);
+        process.exit(result.status ?? 1);
+      }
+      if (pkg.scripts?.["prisma:migrate:deploy"]) {
+        console.log("Migration command: npm run prisma:migrate:deploy");
+        run("npm", ["run", "prisma:migrate:deploy"]);
+      }
+      if (!existsSync(prisma)) {
+        console.error("Prisma CLI not found in the release image. Install it or define prisma:migrate:deploy.");
+        process.exit(1);
+      }
+      const modern = spawnSync(prisma, ["db", "migrate", "--help"], { ...options, encoding: "utf8" });
+      if (modern.status === 0 && /\bprisma\s+db\s+migrate\b/.test(modern.stdout + modern.stderr)) {
+        if (existsSync("./node_modules/.bin/prisma7") || existsSync("./prisma/migrations/migration_lock.toml")) {
+          console.error("Prisma 7 migration tooling or legacy migration files were detected. Define prisma:migrate:deploy as prisma7 migrate deploy for legacy migrations, or prisma db migrate for planned Prisma 8 migrations.");
+          process.exit(1);
+        }
+        console.log("Migration command: prisma db migrate");
+        run(prisma, ["db", "migrate"]);
+      }
+      const legacy = spawnSync(prisma, ["migrate", "deploy", "--help"], { ...options, encoding: "utf8" });
+      if (legacy.status === 0 && /\bprisma\s+migrate\s+deploy\b/.test(legacy.stdout + legacy.stderr)) {
+        console.log("Migration command: prisma migrate deploy");
+        run(prisma, ["migrate", "deploy"]);
+      }
+      console.error("Unable to identify the Prisma migration command. Set prisma:migrate:deploy in package.json.");
+      process.exit(1);
+    ' || return 1
   fi
 }
 

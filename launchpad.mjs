@@ -265,17 +265,25 @@ async function wizard(mode, showFiles) {
       }
 
       if (mode === 'logs') {
+        const kind = await pick('Log type', ['Latest deployment attempt', 'Container output']);
+        const operation = kind === 'Latest deployment attempt' ? 'deploy-log' : 'logs-list';
         let containers;
         let sshOptions;
         try {
-          containers = manage(plan, env, 'logs-list');
+          containers = manage(plan, env, operation);
         } catch {
           console.log('The VPS log helper is unavailable. Enrollment may require your VPS admin login.');
           if (!(await yes('Refresh the VPS helper and retry', 'n'))) return;
           prompt.close();
           sshOptions = enrollManagement(plan, env);
           prompt = openPrompt();
-          containers = manage(plan, env, 'logs-list', '', sshOptions);
+          containers = manage(plan, env, operation, '', sshOptions);
+        }
+        if (operation === 'deploy-log') {
+          section('Deployment log', env.domain);
+          const visible = containers.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+          console.log(visible || 'No saved deployment log yet. Deploy once with the updated helper.');
+          return;
         }
         if (!containers) {
           console.log('No containers found for this environment. Run vps-launchpad deploy first.');
@@ -759,6 +767,7 @@ async function wizard(mode, showFiles) {
     } catch (error) {
       release.status = 'deployment incomplete';
       save();
+      console.error('For the saved server output, open vps-launchpad logs and choose Latest deployment attempt.');
       if (error.exitStatus === 43) {
         throw new Error('The port became busy during deployment. Run deploy again to choose a replacement.');
       }
