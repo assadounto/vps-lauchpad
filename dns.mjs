@@ -44,11 +44,8 @@ function canonicalAddress(address) {
   return isIP(address) === 6 ? new URL('http://[' + address + ']/').hostname : address;
 }
 
-export async function checkDns(records, vps) {
+export async function inspectDns(record, vps) {
   const resolver = new Resolver({ timeout: 2500, tries: 2 });
-  const expected = canonicalAddress(vps);
-  const direct = isIP(vps) !== 0;
-
   async function lookup(query) {
     try {
       return await query();
@@ -58,36 +55,39 @@ export async function checkDns(records, vps) {
     }
   }
 
-  return Promise.all(records.map(async record => {
-    try {
-      const [ipv4, ipv6, aliases] = await Promise.all([
-        lookup(() => resolver.resolve4(record.domain)),
-        lookup(() => resolver.resolve6(record.domain)),
-        record.type === 'CNAME' ? lookup(() => resolver.resolveCname(record.domain)) : []
-      ]);
-      const addresses = [...ipv4, ...ipv6];
-      if (record.type === 'CNAME' && !aliases.some(alias => normalizeHostname(alias) === record.value)) {
-        return 'Pending: ' + record.domain + ' — expected CNAME to ' + record.value
-          + (aliases.length ? ', found ' + aliases.join(', ') : ', no matching alias found');
-      }
-      if (!addresses.length) {
-        return 'Pending: ' + record.domain + ' — no A or AAAA addresses found';
-      }
-      if (direct && addresses.some(address => canonicalAddress(address) !== expected)) {
-        return 'Mismatch: ' + record.domain + ' — expected ' + vps + ', found ' + addresses.join(', ');
-      }
-      return 'OK: ' + record.domain + ' → ' + addresses.join(', ');
-    } catch (error) {
-      return 'Could not check ' + record.domain + ' (' + (error.code ?? error.message) + ')';
+  let addresses = [];
+  try {
+    const [ipv4, ipv6] = await Promise.all([
+      lookup(() => resolver.resolve4(record.domain)),
+      lookup(() => resolver.resolve6(record.domain))
+    ]);
+    addresses = [...ipv4, ...ipv6];
+    if (!addresses.length) {
+      return { state: 'missing', addresses, message: 'Pending: ' + record.domain + ' has no A or AAAA record.' };
     }
-  }));
+
+    const aliases = record.type === 'CNAME' ? await lookup(() => resolver.resolveCname(record.domain)) : [];
+    const expected = isIP(vps) ? [vps] : [
+      ...await lookup(() => resolver.resolve4(vps)),
+      ...await lookup(() => resolver.resolve6(vps))
+    ];
+    const expectedSet = new Set(expected.map(canonicalAddress));
+    const matchesVps = expectedSet.size > 0 && addresses.every(address => expectedSet.has(canonicalAddress(address)));
+    const matchesAlias = record.type !== 'CNAME'
+      || (aliases.length === 1 && normalizeHostname(aliases[0]) === normalizeHostname(record.value));
+    if (!matchesVps || !matchesAlias) {
+      const expectedResult = record.type === 'CNAME' ? 'CNAME to ' + record.value + '; VPS ' + vps : 'VPS ' + vps;
+      return { state: 'mismatch', addresses, message: 'Mismatch: ' + record.domain + ' resolves to '
+        + addresses.join(', ') + (aliases.length ? ' via ' + aliases.join(', ') : '')
+        + '. Expected ' + expectedResult + '.' };
+    }
+    return { state: 'verified', addresses, message: 'Verified: ' + record.domain + ' → ' + addresses.join(', ') };
+  } catch (error) {
+    return { state: 'error', addresses, message: 'DNS lookup could not be completed for '
+      + record.domain + ' (' + (error.code ?? 'resolver error') + ').' };
+  }
 }
 
-export async function resolveDeploymentDomain(domain) {
-  const resolver = new Resolver({ timeout: 2500, tries: 2 });
-  const answers = await Promise.allSettled([resolver.resolve4(domain), resolver.resolve6(domain)]);
-  const addresses = answers.flatMap(result => result.status === 'fulfilled' ? result.value : []);
-  if (addresses.length) return { addresses };
-  const missing = answers.every(result => result.status === 'rejected' && ['ENODATA', 'ENOTFOUND'].includes(result.reason.code));
-  return { addresses, missing };
+export async function checkDns(records, vps) {
+  return Promise.all(records.map(record => inspectDns(record, vps)));
 }

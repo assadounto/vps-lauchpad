@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
-import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns, resolveDeploymentDomain } from './dns.mjs';
+import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns, inspectDns } from './dns.mjs';
 import { checkHttps, deploy, isTlsEmail, enrollManagement, manage, showLogs } from './deploy.mjs';
 import { deleteProject, listProjects, saveProject } from './projects.mjs';
 import { readFileSync, statSync } from 'node:fs';
@@ -158,6 +158,18 @@ async function wizard(mode, showFiles) {
         filter = value === '!' ? '' : value.slice(1).trim().toLowerCase();
         page = 0;
       } else return visible[Number(value) - 1];
+    }
+  }
+
+  async function reviewDns(plan, environments) {
+    const records = dnsRecords({ ...plan, environments });
+    showDns(records);
+    for (;;) {
+      const results = await checkDns(records, plan.vps);
+      results.forEach(result => console.log('  ' + result.message));
+      if (results.every(result => result.state === 'verified')) return;
+      console.log('  Update the records at your DNS provider. You can save setup while DNS is pending.');
+      if (!(await yes('Check DNS again', 'n'))) return;
     }
   }
 
@@ -437,10 +449,15 @@ async function wizard(mode, showFiles) {
             'Push-to-deploy · ' + (installed ? 'installed' : env.actions ? 'requested' : 'off'),
             'Services · PostgreSQL ' + (env.postgres ? 'enabled' : 'off') + ' · Redis ' + (env.redis ? 'enabled' : 'off'),
             'Ports · VPS ' + env.hostPort + ' → container ' + (env.appPort ?? plan.appPort),
+            'DNS · Show records and verify',
             'Back'
           ];
           const action = choices.indexOf(await pick('Change', choices, 'Back'));
-          if (action === 4) break;
+          if (action === 5) break;
+          if (action === 4) {
+            await reviewDns(plan, [env]);
+            continue;
+          }
 
           if (action === 0) {
             if (installed) {
@@ -625,16 +642,10 @@ async function wizard(mode, showFiles) {
         plan.ssh = { user, port: sshPort };
       }
 
-      const records = dnsRecords(plan);
-      showDns(records);
-      if (!project.answers.dnsDone) {
-        while (await yes('Check DNS now', 'n', 'Choose Yes after saving the records with your DNS provider. You can return to this later.')) {
-          const results = await checkDns(records, vps);
-          results.forEach(result => console.log(result));
-          if (results.every(result => result.startsWith('OK:'))) break;
-          console.log('Retry after updating DNS, or continue with a saved plan.');
-        }
-        project.answers.dnsDone = true;
+      if (mode === 'setup') {
+        await reviewDns(plan, plan.environments);
+      } else {
+        showDns(dnsRecords(plan));
       }
 
       project.plan = plan;
@@ -669,16 +680,26 @@ async function wizard(mode, showFiles) {
     const env = plan.environments[labels.indexOf(selected)];
     let hostname = env.domain;
     for (;;) {
-      const dns = await resolveDeploymentDomain(hostname);
-      if (dns.addresses.length) {
-        console.log('  DNS: ' + hostname + ' resolves to ' + dns.addresses.join(', '));
-        break;
-      }
-      section('DNS check', dns.missing ? 'No A or AAAA record found for ' + hostname + '.'
-        : 'DNS lookup failed for ' + hostname + '. Check your connection and try again.');
-      showDns(dnsRecords({ ...plan, environments: [{ ...env, domain: hostname }] }));
-      const next = await pick('How would you like to continue?', ['Retry DNS check', 'Correct the hostname', 'Cancel deployment'], 'Cancel deployment');
+      const record = dnsRecords({ ...plan, environments: [{ ...env, domain: hostname }] })[0];
+      const dns = await inspectDns(record, plan.vps);
+      console.log('  ' + dns.message);
+      if (dns.state === 'verified') break;
+
+      showDns([record]);
+      const options = ['Retry DNS check', 'Correct the hostname', 'Cancel deployment'];
+      const proxy = 'Continue with a confirmed DNS proxy or flattened record';
+      if (dns.state === 'mismatch' && dns.addresses.length) options.splice(2, 0, proxy);
+      const next = await pick('How would you like to continue?', options, 'Cancel deployment');
       if (next === 'Cancel deployment') return;
+      if (next === proxy) {
+        const confirmed = await yes('I verified the origin points to this VPS', 'n',
+          'DNS resolves, but Launchpad cannot verify the route to your VPS. Confirm it in your DNS or proxy dashboard.');
+        if (confirmed) {
+          console.log('  Proceeding with DNS origin confirmed by you.');
+          break;
+        }
+        continue;
+      }
       if (next === 'Correct the hostname') {
         if (project.releases?.[env.name]?.status === 'live' || project.actions?.[env.name]) {
           console.log('  Launchpad cannot rename a live environment or an installed workflow. Restore DNS for the saved hostname.');

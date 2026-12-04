@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.11**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.12**.
 
 ## Table of contents
 
@@ -100,7 +100,7 @@ Each completed answer is saved locally. To resume an unfinished setup, run `setu
 
 Enter only the hostname in Launchpad, for example `dev-api.example.com`. If your DNS provider appends the zone, use the relative name (`dev-api`) in its Name field. Use A or AAAA at the zone apex. An optional development CNAME can point to the production hostname while Caddy or Nginx continues to route the two hostnames to separate containers.
 
-Set records at your DNS provider, then use the wizard’s DNS check. Cached answers, DNS proxies, and flattened CNAMEs may differ from the underlying configuration. A DNS check alone does not verify HTTPS. Check for stale A and AAAA records that point to another server.
+Setup checks every configured environment. For a saved project, open an environment and choose **DNS · Show records and verify**. The wizard prints the exact DNS instructions and gives you a retry option after you edit records with your DNS provider. Cached answers, DNS proxies, and flattened CNAMEs may differ from the underlying configuration. A DNS check alone does not verify HTTPS. Check for stale A and AAAA records that point to another server.
 
 | VPS proxy                        | Launchpad behavior                                                                                                                                               |
 | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -118,7 +118,7 @@ Caddy normally handles its own HTTPS certificate. If Nginx needs a certificate, 
 vps-launchpad deploy
 ```
 
-Select a saved project and environment. Launchpad checks that its hostname resolves before deployment. If it does not, fix DNS and retry, correct a hostname on a first deployment, or cancel. Before the build, Launchpad checks whether the saved VPS loopback port is free or already assigned to this app. If another service owns it, you can choose and save a replacement in the deploy wizard or cancel. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
+Select a saved project and environment. Launchpad checks the selected hostname against the saved VPS and DNS record settings before deployment. Missing DNS or resolver errors stop deployment until the check passes. With a proxy or flattened CNAME, you can proceed after explicitly confirming the origin yourself. Before the build, Launchpad checks whether the saved VPS loopback port is free or already assigned to this app. If another service owns it, you can choose and save a replacement in the deploy wizard or cancel. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
 
 On first use, Launchpad enrolls the `launchpad-deploy` account and verifies key-based SSH. Deployment builds the image, starts selected services, applies Prisma migrations if enabled, starts the app, checks `/health`, applies the proxy route, and checks public HTTPS. A new environment or an update to the server helper can require your administrator login again.
 
