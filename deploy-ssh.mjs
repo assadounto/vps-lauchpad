@@ -42,7 +42,7 @@ export function savedSshArgs(plan, env) {
 export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicKey) {
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
-  const settings = [plan.app, env.name, env.domain, env.hostPort, plan.appPort, plan.repository].map(quote).join(' ');
+  const settings = [plan.app, env.name, env.domain, env.hostPort, env.appPort ?? plan.appPort, plan.repository].map(quote).join(' ');
   const serviceFlags = [env.postgres, env.redis, env.postgres && env.prisma]
     .map(enabled => enabled ? '1' : '0').join(' ');
   const version = digest([remoteScript, manageScript, settings, serviceFlags, 'management-v1'].join('\n'));

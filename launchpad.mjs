@@ -4,7 +4,7 @@ import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns } from './dns.mjs';
 import { checkHttps, deploy, isTlsEmail, enrollManagement, manage, showLogs } from './deploy.mjs';
-import { listProjects, saveProject } from './projects.mjs';
+import { deleteProject, listProjects, saveProject } from './projects.mjs';
 import { readFileSync, statSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { parseEnv } from 'node:util';
@@ -153,11 +153,27 @@ async function wizard(mode, showFiles) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
+    async function removeSavedProject(item) {
+      const name = item.plan?.app ?? item.answers.app ?? item.answers.repository ?? 'this project';
+      if (await yes('Delete the saved project ' + name, 'n',
+        'This removes the local plan from Launchpad. The VPS deployment and GitHub workflow keep running.')) {
+        deleteProject(item.id);
+        console.log('Saved project removed. You can restore its file from ~/.vps-launchpad/deleted-projects.');
+      }
+    }
+
     let project = { answers: {}, releases: {} };
     if (mode !== 'preview' && projects.length) {
       section('Saved projects');
-      const choices = mode === 'setup' ? [...plans, 'Set up a new project'] : plans;
+      const remove = 'Delete a saved project';
+      const choices = mode === 'setup' ? [...plans, 'Set up a new project', remove] : plans;
       const selected = await pick(mode === 'setup' ? 'Open a saved project or start a new one' : 'Select project', choices, plans[0]);
+      if (selected === remove) {
+        const target = await pick('Project to delete', [...plans, 'Cancel'], 'Cancel');
+        if (target === 'Cancel') return;
+        await removeSavedProject(projects[plans.indexOf(target)]);
+        return;
+      }
       if (plans.includes(selected)) {
         project = projects[plans.indexOf(selected)];
         const repo = project.answers.repository ?? project.plan?.repository ?? project.defaults?.repository;
@@ -175,7 +191,7 @@ async function wizard(mode, showFiles) {
             dnsDone: true
           };
           for (const env of plan.environments) {
-            for (const field of ['branch', 'domain', 'hostPort', 'postgres', 'redis', 'prisma', 'actions']) {
+            for (const field of ['branch', 'domain', 'hostPort', 'appPort', 'postgres', 'redis', 'prisma', 'actions']) {
               if (Object.hasOwn(env, field)) project.answers[env.name + '.' + field] = env[field];
             }
           }
@@ -205,8 +221,8 @@ async function wizard(mode, showFiles) {
         console.log('Branch            ' + env.branch);
         console.log('VPS               ' + plan.vps);
         console.log('Public health URL https://' + env.domain + '/health');
-        console.log('Container port    ' + plan.appPort);
-        console.log('VPS port          ' + env.hostPort);
+        console.log('Planned app port  ' + (env.appPort ?? plan.appPort));
+        console.log('Planned VPS port  ' + env.hostPort);
         console.log('Compose project   ' + plan.app + '-' + env.name);
         console.log('PostgreSQL        ' + (env.postgres ? 'Enabled in plan' : 'Not configured'));
         console.log('Redis             ' + (env.redis ? 'Enabled in plan' : 'Not configured'));
@@ -341,10 +357,14 @@ async function wizard(mode, showFiles) {
     }
     const save = () => { if (mode !== 'preview') saveProject(project); };
 
+    function actionsSignature(plan, env) {
+      return JSON.stringify([plan.repository, plan.app, plan.vps, plan.ssh.port, env.branch, env.domain, env.hostPort]);
+    }
+
     async function configureActions(env) {
       if (!env.actions) return;
       const plan = project.plan;
-      const signature = JSON.stringify([plan.repository, plan.app, plan.vps, plan.ssh.port, env.branch, env.domain, env.hostPort]);
+      const signature = actionsSignature(plan, env);
       const existing = project.actions?.[env.name];
       if (existing?.signature === signature) return;
       if (existing) {
@@ -377,11 +397,15 @@ async function wizard(mode, showFiles) {
         project.answers[env.name + '.' + name] = value;
       }
 
-      const options = [...plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain), 'Done'];
+      const options = [...plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain), 'Delete saved project', 'Done'];
       for (;;) {
         section('Edit saved settings', 'Choose an environment. Changes are saved as you go.');
         const target = await pick('Environment', options, 'Done');
         if (target === 'Done') return;
+        if (target === 'Delete saved project') {
+          await removeSavedProject(project);
+          return;
+        }
         const index = options.indexOf(target);
         const env = plan.environments[index];
 
@@ -392,10 +416,11 @@ async function wizard(mode, showFiles) {
             'Branch · ' + env.branch,
             'Push-to-deploy · ' + (installed ? 'installed' : env.actions ? 'requested' : 'off'),
             'Services · PostgreSQL ' + (env.postgres ? 'enabled' : 'off') + ' · Redis ' + (env.redis ? 'enabled' : 'off'),
+            'Ports · VPS ' + env.hostPort + ' → container ' + (env.appPort ?? plan.appPort),
             'Back'
           ];
           const action = choices.indexOf(await pick('Change', choices, 'Back'));
-          if (action === 3) break;
+          if (action === 4) break;
 
           if (action === 0) {
             if (installed) {
@@ -433,6 +458,23 @@ async function wizard(mode, showFiles) {
               }
             } else if (enabled) {
               console.log('  Saved. GitHub Actions setup will run after a successful deployment.');
+            }
+          } else if (action === 3) {
+            const portInRange = (value, min) => /^\d{1,5}$/.test(value) && Number(value) >= min && Number(value) <= 65535;
+            const siblings = plan.environments.filter(item => item !== env);
+            const appPort = Number(await ask('Port inside the container', String(env.appPort ?? plan.appPort),
+              value => portInRange(value, 1), { hint: 'Use the port the app listens on. Enter keeps the current value.', error: 'Choose a port from 1 to 65535.' }));
+            const hostPort = Number(await ask('VPS loopback port', String(env.hostPort),
+              value => portInRange(value, 1024) && siblings.every(item => item.hostPort !== Number(value)),
+              { hint: 'Use a different port for each environment on this VPS.',
+                error: 'Choose a port from 1024 to 65535 that is not used by another environment in this project.' }));
+            if (appPort !== (env.appPort ?? plan.appPort) || hostPort !== env.hostPort) {
+              const sameWorkflow = installed?.signature === actionsSignature(plan, env);
+              saveSetting(env, 'appPort', appPort);
+              saveSetting(env, 'hostPort', hostPort);
+              if (sameWorkflow) installed.signature = actionsSignature(plan, env);
+              save();
+              console.log('  Ports saved. Run deploy to update the container and its proxy route.');
             }
           } else {
             const postgres = await yes('Provision PostgreSQL', env.postgres ? 'y' : 'n',
@@ -694,7 +736,7 @@ function compose(plan, env) {
     '    restart: unless-stopped',
     '    env_file: app.env',
     '    ports:',
-    '      - "127.0.0.1:' + env.hostPort + ':' + plan.appPort + '"'
+    '      - "127.0.0.1:' + env.hostPort + ':' + (env.appPort ?? plan.appPort) + '"'
   ];
   if (env.postgres || env.redis) {
     lines.push('    depends_on:');
@@ -751,11 +793,11 @@ function showPlan(plan, showFiles) {
     console.log('  Services: ' + services.join(', '));
     console.log('  Directory: ' + directory);
     console.log('  Compose project: ' + plan.app + '-' + env.name);
-    console.log('  Caddy upstream: 127.0.0.1:' + env.hostPort);
+    console.log('  Ports: VPS ' + env.hostPort + ' → container ' + (env.appPort ?? plan.appPort));
     console.log('  Push-to-deploy: ' + (env.actions ? 'Enabled in plan' : 'Off in plan'));
     if (env.prisma) console.log('  Release step: run prisma migrate deploy from the release image after PostgreSQL is healthy.');
     if (showFiles) {
-      const appEnv = ['NODE_ENV=production', 'PORT=' + plan.appPort];
+      const appEnv = ['NODE_ENV=production', 'PORT=' + (env.appPort ?? plan.appPort)];
       if (env.postgres) appEnv.push('DATABASE_URL=postgresql://app:REPLACE_WITH_URL_ENCODED_PASSWORD@db:5432/app');
       if (env.redis) appEnv.push('REDIS_URL=redis://:REPLACE_WITH_PASSWORD@redis:6379/0');
       console.log('\n--- ' + directory + '/compose.yml ---\n' + compose(plan, env));

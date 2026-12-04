@@ -92,12 +92,12 @@ prepare_proxy
 install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
 printf '%s\n' "$repository" "$domain" "$host_port" > "$work/owner"
 if [[ -e $directory || -L $directory ]]; then
-  if [[ -L $directory || ! -f $directory/.launchpad-owner ]]; then
+  if [[ -L $directory || ! -f $directory/.launchpad-owner || -L $directory/.launchpad-owner ]]; then
     echo "Existing deployment is outside saved-plan management: $directory." >&2
     exit 1
   fi
-  if ! cmp -s -- "$work/owner" "$directory/.launchpad-owner"; then
-    echo "The saved repository, domain, or VPS port differs from the registered deployment." >&2
+  if [[ $(head -n 2 "$work/owner") != "$(head -n 2 "$directory/.launchpad-owner")" ]]; then
+    echo "The saved repository or domain differs from the registered deployment." >&2
     exit 1
   fi
 else
@@ -121,8 +121,12 @@ if [[ -d $pending ]]; then
   fi
   rollback
 fi
-if [[ ! -f $active && -n $(ss -H -ltn "sport = :$host_port") ]]; then
-  echo "VPS port $host_port is already in use." >&2
+active_host_port=''
+if [[ -f $active ]]; then
+  active_host_port=$(sed -nE 's/^[[:space:]]*-[[:space:]]*"127\.0\.0\.1:([0-9]+):[0-9]+"[[:space:]]*$/\1/p' "$active")
+fi
+if [[ $host_port != "$active_host_port" && -n $(ss -H -ltn "sport = :$host_port") ]]; then
+  echo "VPS port $host_port is already in use. Choose another port in setup." >&2
   exit 1
 fi
 

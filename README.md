@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.5**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.6**.
 
 ## Table of contents
 
@@ -88,7 +88,7 @@ Projects can reuse a VPS and proxy. Give each environment a distinct app/project
 
 ### Reopen or edit setup
 
-Each completed answer is saved locally. To resume an unfinished setup, run `setup` again and choose the saved project. A completed project opens an edit menu for **Branch**, **Push-to-deploy**, and **Services**. The menu reuses the saved repo, SSH settings, domains, and ports. A branch with a Launchpad-installed workflow cannot be remapped through this menu.
+Each completed answer is saved locally. To resume an unfinished setup, run `setup` again and choose the saved project. A completed project opens an edit menu for **Branch**, **Push-to-deploy**, **Services**, and **Ports**. The menu reuses the saved repo, SSH settings, and domains. Open **Ports** to change the VPS loopback port or the app's container port for just that environment. Run deploy to apply the new mapping and update the proxy route. Completed and unfinished projects can be removed from the setup menu. This only archives the local plan to `~/.vps-launchpad/deleted-projects/`; restore it by copying the file back to `projects/` under its original project UUID filename. Containers, data, and workflows stay in place. A branch with a Launchpad-installed workflow cannot be remapped through this menu.
 
 ## Configure DNS and HTTPS
 
@@ -241,7 +241,7 @@ The first SSH connection uses your existing administrator login. OpenSSH may ask
 | Setup asks for the VPS address again                      | Open the saved project rather than creating a new one. An unfinished first setup resumes at the missing answer. Update Launchpad if an older edit left a completed project looking unfinished.         |
 | SSH keeps asking for a password or says permission denied | Test the administrator login with OpenSSH. Verify username, port and key. A helper update can require a fresh admin session even after the deploy key was enrolled.                                    |
 | `Ports 80 or 443 are occupied`                            | Read the listed Docker bindings or host listeners. Launchpad can reuse supported Caddy or Nginx configurations. Identify other proxy owners before making changes.                                     |
-| `VPS port ... is already in use`                          | Pick a different loopback port during first setup. For an already registered environment, moving its port or hostname needs manual reconfiguration.                                                    |
+| `VPS port ... is already in use`                          | Pick a different VPS loopback port in Setup → Ports and redeploy. Changing an already registered hostname needs manual reconfiguration.                                                    |
 | Certbot fails or HTTPS is unverified                      | Check DNS, public port 80, the Nginx route and certificate logs. Validate the public endpoint with `curl -f https://YOUR_DOMAIN/health`.                                                               |
 | Image builds but app health fails                         | Verify `npm start`, `0.0.0.0`, the container port and `/health`. Use `logs` and review any rollback output from the deployment.                                                                        |
 | Next.js build cannot find a variable or fetch data        | Add the value in the appropriate build scope and confirm the data source is reachable during image build. A custom Dockerfile must mount the Launchpad build secret.                                   |

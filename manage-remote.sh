@@ -19,9 +19,9 @@ case "$operation" in
 esac
 
 [[ $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ && $environment =~ ^(production|development)$ ]] || exit 1
-expected=$(printf '%s\n' "$repository" "$domain" "$host_port")
+expected=$(printf '%s\n' "$repository" "$domain")
 if [[ -e $directory || -L $directory ]]; then
-  if [[ -L $directory || ! -f $owner || -L $owner || $(cat "$owner") != "$expected" ]]; then
+  if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 2 "$owner") != "$expected" ]]; then
     echo "VPS deployment settings do not match this saved plan." >&2
     exit 1
   fi
@@ -37,6 +37,11 @@ if [[ $operation == info ]]; then
   printf 'VPS directory     %s\n' "$directory"
   if [[ -f $directory/compose.yml ]]; then
     printf 'Compose file      %s/compose.yml\n' "$directory"
+    live_ports=$(sed -nE 's/^[[:space:]]*-[[:space:]]*"127\.0\.0\.1:([0-9]+):([0-9]+)"[[:space:]]*$/\1:\2/p' "$directory/compose.yml")
+    if [[ $live_ports =~ ^[0-9]+:[0-9]+$ ]]; then
+      printf 'VPS mapping       %s (VPS:container)\n' "$live_ports"
+      host_port=${live_ports%%:*}
+    fi
   else
     echo 'Compose file      Not deployed'
   fi
@@ -148,11 +153,11 @@ flock -n 9 || { echo "A Launchpad operation is running on the VPS. Try again whe
 
 # Recheck after taking the same lock as deploy.
 if [[ -e $directory || -L $directory ]]; then
-  [[ ! -L $directory && -f $owner && ! -L $owner && $(cat "$owner") == "$expected" ]] || exit 1
+  [[ ! -L $directory && -f $owner && ! -L $owner && $(head -n 2 "$owner") == "$expected" ]] || exit 1
 else
   install -d -o root -g root -m 0755 "$(dirname "$directory")"
   staging=$(mktemp -d "$(dirname "$directory")/.launchpad.XXXXXX")
-  printf '%s\n' "$expected" > "$staging/.launchpad-owner"
+  printf '%s\n' "$expected" "$host_port" > "$staging/.launchpad-owner"
   mv -T -- "$staging" "$directory"
 fi
 if [[ -e $file || -L $file ]]; then

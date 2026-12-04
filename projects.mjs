@@ -27,3 +27,10 @@ export function saveProject(project) {
     rmSync(staging, { force: true });
   }
 }
+
+export function deleteProject(id) {
+  if (typeof id !== 'string' || !/^[\da-f-]{36}$/.test(id)) throw new Error('Invalid saved project ID.');
+  const deleted = join(homedir(), '.vps-launchpad', 'deleted-projects');
+  mkdirSync(deleted, { recursive: true, mode: 0o700 });
+  renameSync(join(projects, id + '.json'), join(deleted, id + '.' + randomUUID() + '.json'));
+}
