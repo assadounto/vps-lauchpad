@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.12**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.13**.
 
 ## Table of contents
 
@@ -100,7 +100,7 @@ Each completed answer is saved locally. To resume an unfinished setup, run `setu
 
 Enter only the hostname in Launchpad, for example `dev-api.example.com`. If your DNS provider appends the zone, use the relative name (`dev-api`) in its Name field. Use A or AAAA at the zone apex. An optional development CNAME can point to the production hostname while Caddy or Nginx continues to route the two hostnames to separate containers.
 
-Setup checks every configured environment. For a saved project, open an environment and choose **DNS · Show records and verify**. The wizard prints the exact DNS instructions and gives you a retry option after you edit records with your DNS provider. Cached answers, DNS proxies, and flattened CNAMEs may differ from the underlying configuration. A DNS check alone does not verify HTTPS. Check for stale A and AAAA records that point to another server.
+Setup checks every configured environment. For a saved project, open an environment and choose **DNS → Show records and verify**. The wizard prints the exact DNS instructions and gives you a retry option after you edit records with your DNS provider. Open **DNS → Change hostname** to save a correction, and redeploy to apply it. Development environments on an IP-based VPS can also switch between a direct record and a CNAME to production. A hostname managed by an installed GitHub Actions workflow requires a coordinated workflow change. Cached answers, DNS proxies, and flattened CNAMEs may differ from the underlying configuration. A DNS check alone does not verify HTTPS. Check for stale A and AAAA records that point to another server.
 
 | VPS proxy                        | Launchpad behavior                                                                                                                                               |
 | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -241,7 +241,7 @@ The first SSH connection uses your existing administrator login. OpenSSH may ask
 | Setup asks for the VPS address again                      | Open the saved project rather than creating a new one. An unfinished first setup resumes at the missing answer. Update Launchpad if an older edit left a completed project looking unfinished.         |
 | SSH keeps asking for a password or says permission denied | Test the administrator login with OpenSSH. Verify username, port and key. A helper update can require a fresh admin session even after the deploy key was enrolled.                                    |
 | `Ports 80 or 443 are occupied`                            | Read the listed Docker bindings or host listeners. Launchpad can reuse supported Caddy or Nginx configurations. Identify other proxy owners before making changes.                                     |
-| `VPS port ... is already in use`                          | Pick a different VPS loopback port in Setup → Ports and redeploy. Changing an already registered hostname needs manual reconfiguration.                                                    |
+| `VPS port ... is already in use`                          | Pick a different VPS loopback port in Setup → Ports and redeploy. You can also change the hostname in Setup → DNS.                                                    |
 | Certbot fails or HTTPS is unverified                      | Check DNS, public port 80, the Nginx route and certificate logs. Validate the public endpoint with `curl -f https://YOUR_DOMAIN/health`.                                                               |
 | Image builds but app health fails                         | Verify `npm start`, `0.0.0.0`, the container port and `/health`. Use `logs` and review any rollback output from the deployment.                                                                        |
 | Next.js build cannot find a variable or fetch data        | Add the value in the appropriate build scope and confirm the data source is reachable during image build. A custom Dockerfile must mount the Launchpad build secret.                                   |

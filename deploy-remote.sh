@@ -60,6 +60,12 @@ clear_pending() {
 
 rollback() {
   local route_removed=0
+  local domain=$domain
+  if [[ -f $pending/previous.owner ]]; then
+    domain=$(sed -n '2p' "$pending/previous.owner")
+    install -m 0644 -- "$pending/previous.owner" "$directory/.owner.restore" &&
+      mv -fT -- "$directory/.owner.restore" "$directory/.launchpad-owner" || return 1
+  fi
   echo "Recovering the previous state for $project."
   if [[ -f $pending/previous.yml ]]; then
     install -m 0600 -- "$pending/previous.yml" "$directory/compose.restore" &&
@@ -114,11 +120,6 @@ if [[ -e $directory || -L $directory ]]; then
     echo "The saved repository differs from the registered deployment." >&2
     exit 1
   fi
-  registered_domain=$(sed -n '2p' "$directory/.launchpad-owner")
-  if [[ $registered_domain != "$domain" && -f $active && ! -d $pending ]]; then
-    echo "Cannot rename a running environment. Use its registered hostname: $registered_domain." >&2
-    exit 1
-  fi
 else
   if [[ -e $site || -L $site ]] || [[ -n $(docker ps -aq --filter "label=com.docker.compose.project=$project") ]]; then
     echo "The Caddy site or Docker project is already in use." >&2
@@ -143,14 +144,6 @@ if [[ -d $pending ]]; then
     exit 1
   fi
   rollback
-fi
-if [[ -n ${registered_domain:-} && $registered_domain != "$domain" ]]; then
-  if [[ -e $active || -e $site || -L $site ]]; then
-    echo "Cannot rename an environment with an existing deployment or proxy route: $registered_domain." >&2
-    exit 1
-  fi
-  install -m 0644 "$work/owner" "$directory/.owner.next"
-  mv -fT -- "$directory/.owner.next" "$directory/.launchpad-owner"
 fi
 if check_vps_port "$host_port"; then
   :
@@ -256,6 +249,7 @@ fi
 
 phase='Compose configuration'
 mkdir -- "$work/transaction"
+cp -- "$directory/.launchpad-owner" "$work/transaction/previous.owner"
 printf '%s\n' "$config" > "$work/transaction/proxy"
 if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
 if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
@@ -357,6 +351,9 @@ else
   write_proxy_config
 fi
 
+# The route is ready. Commit its hostname before clearing the rollback journal.
+install -m 0644 "$work/owner" "$directory/.owner.next"
+mv -fT -- "$directory/.owner.next" "$directory/.launchpad-owner"
 # Rename before deleting so a terminated cleanup cannot leave half a backup.
 clear_pending
 transaction=0

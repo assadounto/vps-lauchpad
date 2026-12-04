@@ -23,7 +23,8 @@ esac
 expected=$(printf '%s\n' "$repository" "$domain")
 if [[ -e $directory || -L $directory ]]; then
   if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 1 "$owner") != "$repository" ]] ||
-     [[ $operation != port-check && $(head -n 2 "$owner") != "$expected" ]]; then
+     { [[ $operation != port-check && $operation != info && $operation != deploy-log ]] &&
+       [[ $(head -n 2 "$owner") != "$expected" ]]; }; then
     echo "VPS deployment settings do not match this saved plan." >&2
     exit 1
   fi
@@ -53,6 +54,9 @@ fi
 
 if [[ $operation == info ]]; then
   printf 'VPS directory     %s\n' "$directory"
+  if [[ -f $owner && -f $directory/compose.yml ]]; then
+    printf 'Deployed hostname  %s\n' "$(sed -n '2p' "$owner")"
+  fi
   if [[ -f $directory/compose.yml ]]; then
     printf 'Compose file      %s/compose.yml\n' "$directory"
     live_ports=$(sed -nE 's/^[[:space:]]*-[[:space:]]*"127\.0\.0\.1:([0-9]+):([0-9]+)"[[:space:]]*$/\1:\2/p' "$directory/compose.yml")

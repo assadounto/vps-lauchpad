@@ -393,6 +393,30 @@ async function wizard(mode, showFiles) {
       return JSON.stringify([plan.repository, plan.app, plan.vps, plan.ssh.port, env.branch, env.domain, env.hostPort]);
     }
 
+    async function askDomain(plan, env, current = env.domain) {
+      return normalizeHostname(await ask('Public hostname', current,
+        value => isHostname(value) && normalizeHostname(value) !== plan.vps
+          && plan.environments.every(item => item === env || item.domain !== normalizeHostname(value)),
+        { hint: 'Enter a hostname you control, such as cloud.griotiq.com.',
+          error: 'Use a unique hostname, with no https://, port, or path.' }));
+    }
+
+    function saveDomain(plan, env, hostname) {
+      const original = env.domain;
+      env.domain = hostname;
+      project.answers[env.name + '.domain'] = hostname;
+      for (const item of plan.environments) {
+        if (item.dnsAlias === original) item.dnsAlias = hostname;
+      }
+      const production = plan.environments.find(item => item.name === 'production');
+      const development = plan.environments.find(item => item.name === 'development');
+      if (development?.dnsAlias && production?.domain.endsWith('.' + development.domain)) {
+        delete development.dnsAlias;
+        project.answers.aliasDevelopment = false;
+      }
+      save();
+    }
+
     async function configureActions(env) {
       if (!env.actions) return;
       const plan = project.plan;
@@ -449,13 +473,45 @@ async function wizard(mode, showFiles) {
             'Push-to-deploy · ' + (installed ? 'installed' : env.actions ? 'requested' : 'off'),
             'Services · PostgreSQL ' + (env.postgres ? 'enabled' : 'off') + ' · Redis ' + (env.redis ? 'enabled' : 'off'),
             'Ports · VPS ' + env.hostPort + ' → container ' + (env.appPort ?? plan.appPort),
-            'DNS · Show records and verify',
+            'DNS · Check records or change hostname',
             'Back'
           ];
           const action = choices.indexOf(await pick('Change', choices, 'Back'));
           if (action === 5) break;
           if (action === 4) {
-            await reviewDns(plan, [env]);
+            for (;;) {
+              const production = plan.environments.find(item => item.name === 'production');
+              const canAlias = env.name === 'development' && isIP(plan.vps)
+                && production && !production.domain.endsWith('.' + env.domain);
+              const dnsOptions = ['Show records and verify', 'Change hostname'];
+              if (canAlias) dnsOptions.push('Change development DNS record');
+              dnsOptions.push('Back');
+              const choice = await pick('DNS settings', dnsOptions, 'Back');
+              if (choice === 'Back') break;
+              if (choice === 'Show records and verify') {
+                await reviewDns(plan, [env]);
+              } else if (choice === 'Change hostname') {
+                if (installed) {
+                  console.log('  An installed GitHub workflow uses the current hostname. Update or remove that workflow before migrating it.');
+                  continue;
+                }
+                const hostname = await askDomain(plan, env);
+                if (hostname === env.domain) continue;
+                if (!(await yes('Save ' + hostname + ' for ' + env.name, 'y',
+                  'The VPS route changes on the next deploy. Point the new hostname to the VPS first.'))) continue;
+                saveDomain(plan, env, hostname);
+                options[index] = env.name + ' · ' + env.branch + ' · ' + hostname;
+                await reviewDns(plan, [env]);
+              } else {
+                const alias = await yes('Use a CNAME to ' + production.domain, env.dnsAlias ? 'y' : 'n',
+                  'Choose No to point this hostname directly to the VPS IP.');
+                if (alias) env.dnsAlias = production.domain;
+                else delete env.dnsAlias;
+                project.answers.aliasDevelopment = alias;
+                save();
+                await reviewDns(plan, [env]);
+              }
+            }
             continue;
           }
 
@@ -701,25 +757,16 @@ async function wizard(mode, showFiles) {
         continue;
       }
       if (next === 'Correct the hostname') {
-        if (project.releases?.[env.name]?.status === 'live' || project.actions?.[env.name]) {
-          console.log('  Launchpad cannot rename a live environment or an installed workflow. Restore DNS for the saved hostname.');
+        if (project.actions?.[env.name]) {
+          console.log('  An installed GitHub workflow uses the saved hostname. Restore DNS or update that workflow before migrating it.');
           continue;
         }
-        hostname = normalizeHostname(await ask('Correct public hostname', hostname,
-          value => isHostname(value) && normalizeHostname(value) !== plan.vps
-            && plan.environments.every(item => item === env || item.domain !== normalizeHostname(value)),
-          { error: 'Use a unique hostname, with no https:// or path.' }));
+        hostname = await askDomain(plan, env, hostname);
       }
     }
     if (hostname !== env.domain) {
       if (!(await yes('Save ' + hostname + ' as the deployment hostname', 'y'))) return;
-      const original = env.domain;
-      env.domain = hostname;
-      project.answers[env.name + '.domain'] = hostname;
-      for (const item of plan.environments) {
-        if (item.dnsAlias === original) item.dnsAlias = hostname;
-      }
-      save();
+      saveDomain(plan, env, hostname);
     }
     console.log('Deploy ' + plan.repository + ' (' + env.branch + ') to '
       + plan.vps + ' at https://' + env.domain + '.');
