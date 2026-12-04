@@ -66,7 +66,7 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicK
     const helper = '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
       + 'IFS= read -r request\n'
       + 'if [[ $request == ' + quote('probe ' + version) + ' ]]; then printf "launchpad-ready\\n"; exit 0; fi\n'
-      + 'case "$request" in info|env-list|env-view|env-merge|env-remove|build-env-list|build-env-view|build-env-merge|build-env-remove|logs-list|logs-read|port-check) exec bash -c '
+      + 'case "$request" in info|env-format|env-list|env-view|env-merge|env-remove|env-replace|build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace|logs-list|logs-read|port-check) exec bash -c '
       + quote(manageScript) + ' launchpad-manage ' + settings + ' "$request";; esac\n'
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
       + 'read -r tls_email\n'

@@ -59,7 +59,7 @@ clear_pending() {
 rollback() {
   echo "Recovering the previous state for $project."
   if [[ -f $pending/previous.yml ]]; then
-    cp -- "$pending/previous.yml" "$directory/compose.restore" &&
+    install -m 0600 -- "$pending/previous.yml" "$directory/compose.restore" &&
       mv -f -- "$directory/compose.restore" "$active" &&
       compose "$active" up -d --remove-orphans || return 1
   elif [[ -f $active ]]; then
@@ -146,7 +146,7 @@ for source in "$directory/app.env" "$directory/build.env"; do
   if [[ -e $source || -L $source ]]; then
     [[ -f $source && ! -L $source ]] || { echo "Expected a regular environment file: $source." >&2; exit 1; }
     if [[ $source == "$directory/app.env" ]]; then
-      grep -E '^NEXT_PUBLIC_[A-Za-z0-9_]*=' "$source" >> "$build_values" || [[ $? == 1 ]]
+      grep -E '^NEXT_PUBLIC_[A-Za-z0-9_]*[:=]' "$source" >> "$build_values" || [[ $? == 1 ]]
     else
       printf '\n' >> "$build_values"
       cat -- "$source" >> "$build_values"
@@ -184,7 +184,12 @@ RUN --mount=type=secret,id=launchpad_build_env \
     export DATABASE_URL='postgresql://build:build@127.0.0.1:5432/build' \
     && if [ -f /run/secrets/launchpad_build_env ]; then \
          while IFS= read -r entry || [ -n "$entry" ]; do \
-           case "$entry" in *=*) export "$entry" ;; esac; \
+           name=${entry%%[:=]*}; \
+           case "$entry" in \
+             "$name="*) export "$entry" ;; \
+             "$name:"*) decoded=$(printf %s "${entry#*:}" | base64 -d && printf .) || exit 1; \
+                         export "$name=${decoded%.}" ;; \
+           esac; \
          done < /run/secrets/launchpad_build_env; \
        fi \
     && if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
@@ -216,6 +221,7 @@ mkdir -- "$work/transaction"
 printf '%s\n' "$config" > "$work/transaction/proxy"
 if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
 if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
+install -m 0600 /dev/null "$work/compose.yml"
 cat > "$work/compose.yml" <<COMPOSE
 services:
   app:
@@ -229,6 +235,7 @@ services:
 COMPOSE
 stage_app_env
 if [[ -n $release_env ]]; then
+  prepare_multiline_env "$release_env" "$work/compose.yml"
   cat >> "$work/compose.yml" <<COMPOSE
     env_file:
       - path: "$release_env"
@@ -280,7 +287,7 @@ transaction=1
 staging=$(mktemp -d "$directory/.pending.XXXXXX")
 cp -a -- "$work/transaction/." "$staging/"
 mv -T -- "$staging" "$pending"
-install -m 0644 "$work/compose.yml" "$directory/compose.next"
+install -m 0600 "$work/compose.yml" "$directory/compose.next"
 mv -f -- "$directory/compose.next" "$active"
 
 start_services

@@ -29,11 +29,11 @@ stage_app_env() {
     [[ -f $file && ! -L $file ]] || { echo "Expected a regular app.env file." >&2; return 1; }
   fi
   if [[ -s $file ]]; then
-    if (( postgres )) && grep -q '^DATABASE_URL=' "$file"; then
+    if (( postgres )) && grep -q '^DATABASE_URL[:=]' "$file"; then
       echo "DATABASE_URL already exists in app.env. Remove it with vps-launchpad env to use built-in PostgreSQL, or leave PostgreSQL off to keep your external database." >&2
       return 1
     fi
-    if (( redis )) && grep -q '^REDIS_URL=' "$file"; then
+    if (( redis )) && grep -q '^REDIS_URL[:=]' "$file"; then
       echo "REDIS_URL already exists in app.env. Remove it with vps-launchpad env to use built-in Redis, or leave Redis off to keep your external Redis." >&2
       return 1
     fi
@@ -110,4 +110,34 @@ start_services() {
     echo "Applying Prisma migrations with the release image."
     compose "$active" run --no-deps --rm --entrypoint ./node_modules/.bin/prisma app migrate deploy || return 1
   fi
+}
+
+prepare_multiline_env() {
+  local snapshot=$1 compose_file=$2
+  if ! grep -Eq '^[A-Za-z_][A-Za-z0-9_]*:' "$snapshot"; then return 0; fi
+  command -v python3 >/dev/null || apt_install python3 || return 1
+  python3 - "$snapshot" "$compose_file" <<'PY'
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+snapshot, compose = map(Path, sys.argv[1:])
+variables, raw = [], []
+for line in snapshot.read_text(encoding="utf-8").split("\n"):
+    match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*):([A-Za-z0-9+/=]+)", line)
+    if match:
+        name, encoded = match.groups()
+        value = base64.b64decode(encoded, validate=True).decode("utf-8")
+        if "\0" in value:
+            sys.exit("An environment variable contains a null byte.")
+        # Compose interpolates dollar signs in YAML strings.
+        variables.append("      " + name + ": " + json.dumps(value.replace("$", "$$"), ensure_ascii=False))
+    elif line:
+        raw.append(line)
+contents = compose.read_text(encoding="utf-8")
+compose.write_text(contents.replace("\n    ports:\n", "\n" + "\n".join(variables) + "\n    ports:\n", 1), encoding="utf-8")
+snapshot.write_text("".join(line + "\n" for line in raw), encoding="utf-8")
+PY
 }

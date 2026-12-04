@@ -12,7 +12,7 @@ directory="/opt/apps/$app/$environment"
 file="$directory/app.env"
 owner="$directory/.launchpad-owner"
 case "$operation" in
-  build-env-list|build-env-view|build-env-merge|build-env-remove)
+  build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace)
     file="$directory/build.env"
     operation=${operation#build-}
     ;;
@@ -29,7 +29,7 @@ fi
 
 list_names() {
   if [[ -f $file && ! -L $file ]]; then
-    awk -F '=' '/^[A-Za-z_][A-Za-z0-9_]*=/{print $1}' "$file" | sort -u
+    awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print $1}' "$file" | sort -u
   fi
 }
 
@@ -115,7 +115,7 @@ if [[ $operation == info ]]; then
   fi
   if [[ -f $directory/build.env && ! -L $directory/build.env ]]; then
     printf 'Build env file    %s/build.env\n' "$directory"
-    awk -F '=' '/^[A-Za-z_][A-Za-z0-9_]*=/{print "  " $1 " (hidden)"}' "$directory/build.env"
+    awk -F '[:=]' '/^[A-Za-z_][A-Za-z0-9_]*[:=]/{print "  " $1 " (hidden)"}' "$directory/build.env"
   fi
   exit 0
 fi
@@ -158,12 +158,17 @@ if [[ $operation == env-view ]]; then
   exit 0
 fi
 
+if [[ $operation == env-format ]]; then
+  printf '2\n'
+  exit 0
+fi
+
 if [[ $operation == env-list ]]; then
   list_names
   exit 0
 fi
 
-[[ $operation == env-merge || $operation == env-remove ]] || exit 1
+[[ $operation == env-merge || $operation == env-remove || $operation == env-replace ]] || exit 1
 exec 9>/run/lock/vps-launchpad.lock
 flock -n 9 || { echo "A Launchpad operation is running on the VPS. Try again when it finishes." >&2; exit 1; }
 
@@ -190,8 +195,14 @@ while IFS= read -r line; do
     name=$line
     [[ $line != *=* ]] || exit 1
   else
-    name=${line%%=*}
-    [[ $line == *=* ]] || exit 1
+    name=${line%%[:=]*}
+    if [[ "$line" == "$name:"* ]]; then
+      data=${line#*:}
+      [[ $data =~ ^[A-Za-z0-9+/]+={0,2}$ ]] &&
+        printf '%s' "$data" | base64 -d >/dev/null || exit 1
+    elif [[ "$line" != "$name="* ]]; then
+      exit 1
+    fi
   fi
   if [[ ! $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ || $name == PORT || $name == NODE_ENV ]]; then
     echo "Invalid or reserved variable name. PORT and NODE_ENV are managed by Launchpad." >&2
@@ -201,9 +212,9 @@ while IFS= read -r line; do
 done
 
 if [[ ! -s $incoming ]]; then exit 1; fi
-if [[ -f $file ]]; then
-  awk -F '=' 'NR == FNR { keys[$1]=1; next } !($1 in keys)' "$incoming" "$file" > "$next"
+if [[ $operation != env-replace && -f $file ]]; then
+  awk -F '[:=]' 'NR == FNR { keys[$1]=1; next } !($1 in keys)' "$incoming" "$file" > "$next"
 fi
-if [[ $operation == env-merge ]]; then cat "$incoming" >> "$next"; fi
+if [[ $operation != env-remove ]]; then cat "$incoming" >> "$next"; fi
 mv -fT -- "$next" "$file"
 printf 'Saved %s. Run vps-launchpad deploy to apply the changes.\n' "$file"
