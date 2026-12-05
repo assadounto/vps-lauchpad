@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { enrollManagement } from './deploy.mjs';
-import { verifiedHostKeys } from './team-ssh.mjs';
+import { teamCall, verifiedHostKeys } from './team-ssh.mjs';
 
 function command(program, args, input, optional = false) {
   const result = spawnSync(program, args, { input, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
@@ -19,6 +19,9 @@ function api(path, method = 'GET', data, optional = false) {
   const response = command('gh', args, data === undefined ? undefined : JSON.stringify(data), optional);
   return response ? JSON.parse(response) : response;
 }
+
+const launchpadSecrets = ['LAUNCHPAD_SSH_KEY', 'LAUNCHPAD_KNOWN_HOSTS', 'LAUNCHPAD_VPS_HOST',
+  'LAUNCHPAD_SSH_PORT', 'LAUNCHPAD_SSH_USER', 'LAUNCHPAD_DEPLOY_TARGET', 'LAUNCHPAD_HEALTH_URL'];
 
 function workflow(plan, env, target, legacy = false) {
   const variable = name => '$' + '{{ ' + name + ' }}';
@@ -119,12 +122,13 @@ export function enableActions(plan, env) {
     const opts = ['--repo', plan.repository, '--env', target];
     const secretNames = new Set(JSON.parse(command('gh', ['secret', 'list', '--json', 'name', ...opts])).map(item => item.name));
     const putSecret = (name, value) => command('gh', ['secret', 'set', name, ...opts], String(value));
-    if (!secretNames.has('LAUNCHPAD_SSH_KEY')) {
+    const registered = !plan.ssh.team || teamCall(plan.vps, plan.ssh, 'ci-status', { target: plan.app + '-' + env.name });
+    if (!secretNames.has('LAUNCHPAD_SSH_KEY') || !registered) {
       const key = join(work, 'key');
       command('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
       const publicKey = readFileSync(key + '.pub', 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');
-      enrollManagement(plan, env, publicKey);
       putSecret('LAUNCHPAD_SSH_KEY', readFileSync(key, 'utf8'));
+      enrollManagement(plan, env, publicKey);
     }
     putSecret('LAUNCHPAD_KNOWN_HOSTS', records + '\n');
     putSecret('LAUNCHPAD_VPS_HOST', plan.vps);
@@ -146,5 +150,35 @@ export function enableActions(plan, env) {
     return path;
   } finally {
     rmSync(work, { recursive: true, force: true });
+  }
+}
+
+export function removeActions(plan, env) {
+  const repo = 'repos/' + plan.repository;
+  const target = 'launchpad-' + plan.app + '-' + env.name;
+  const path = '.github/workflows/' + target + '.yml';
+  const branch = encodeURIComponent(env.branch);
+  const ref = repo + '/contents/' + path;
+  const existing = api(ref + '?ref=' + branch, 'GET', undefined, true);
+  if (existing) {
+    const previous = Buffer.from(existing.content, 'base64').toString('utf8');
+    if (![workflow(plan, env, target), workflow(plan, env, target, true)].includes(previous)) {
+      throw new Error('The workflow was customized. Review and remove it directly on GitHub.');
+    }
+    api(ref, 'DELETE', { branch: env.branch, sha: existing.sha, message: 'Remove Launchpad workflow for ' + env.name });
+  }
+  const args = ['--repo', plan.repository, '--env', target];
+  const environment = repo + '/environments/' + target;
+  if (api(environment, 'GET', undefined, true)) {
+    const available = JSON.parse(command('gh', ['secret', 'list', '--json', 'name', ...args])).map(item => item.name);
+    for (const name of launchpadSecrets.filter(item => available.includes(item))) {
+      command('gh', ['secret', 'delete', name, ...args]);
+    }
+    const policies = api(environment + '/deployment-branch-policies?per_page=100', 'GET', undefined, true);
+    for (const rule of policies?.branch_policies ?? []) {
+      if (rule.name === env.branch && rule.type === 'branch') {
+        api(environment + '/deployment-branch-policies/' + rule.id, 'DELETE');
+      }
+    }
   }
 }

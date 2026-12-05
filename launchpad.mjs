@@ -13,7 +13,7 @@ import { parseEnv } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
-import { canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
+import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
   refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
 import { validMember } from './team-ssh.mjs';
 import { createInterface } from 'node:readline/promises';
@@ -613,7 +613,30 @@ async function wizard(mode, showFiles) {
         const plan = project.plan;
         section('Shared VPS settings', 'Connected as ' + plan.ssh.user);
         const labels = plan.environments.map(env => env.name + ' · ' + env.domain);
-        const selected = await pick('Environment', [...labels, 'Delete saved project', 'Done'], 'Done');
+        const missing = ['production', 'development'].find(name => !plan.environments.some(env => env.name === name) && !plan.teamArchived?.includes(name));
+        const owner = Object.values(plan.teamPermissions).some(permission => permission.role === 'owner');
+        const add = 'Add ' + missing + ' environment';
+        const selected = await pick('Environment',
+          [...labels, ...(owner && missing ? [add] : []), 'Delete saved project', 'Done'], 'Done');
+        if (selected === add) {
+          connectGitHub();
+          const branches = githubList('repos/' + plan.repository + '/branches?per_page=100', '.[].name')
+            .filter(branch => plan.environments.every(env => env.branch !== branch));
+          const env = { name: missing, branch: await pick('Deploy branch', branches) };
+          env.domain = await askDomain(plan, env, '');
+          env.hostPort = Number(await ask('VPS loopback port', missing === 'production' ? '13000' : '13001',
+            value => /^\d{1,5}$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535
+              && plan.environments.every(other => other.hostPort !== Number(value))));
+          env.appPort = Number(await ask('Container port', String(plan.appPort),
+            value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535));
+          env.postgres = await yes('Provision PostgreSQL', 'n');
+          env.redis = await yes('Provision Redis', 'n');
+          env.prisma = env.postgres && await yes('Run Prisma migrations', 'n');
+          env.actions = await yes('Request push-to-deploy', 'n');
+          addTeamEnvironment(project, env);
+          status('ok', 'Environment saved. Run deploy to start it.');
+          continue;
+        }
         if (selected === 'Done') return;
         if (selected === 'Delete saved project') return await removeSavedProject(project);
         const env = plan.environments[labels.indexOf(selected)];

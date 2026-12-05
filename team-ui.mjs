@@ -4,7 +4,8 @@ import { isHostname, normalizeHostname } from './dns.mjs';
 import { teamFiles } from './deploy.mjs';
 import { legacyPublicKey } from './deploy-ssh.mjs';
 import { applySharedPlan, planRevision, sharedPlan } from './server-projects.mjs';
-import { saveProject } from './projects.mjs';
+import { deleteProject, saveProject } from './projects.mjs';
+import { removeActions } from './actions.mjs';
 import { fingerprint, finishApproval, makeApproval, makeJoinRequest, pinHost, publicTeamKey, readJoinRequest,
   saveServer, teamCall, teamServers, validMember, verifiedHostKeys } from './team-ssh.mjs';
 import { heading, status } from './terminal.mjs';
@@ -13,7 +14,7 @@ const installer = readFileSync(new URL('./team-install.py', import.meta.url), 'u
 const serverLabel = ({ vps, ssh }) => ssh.user + '@' + vps + ':' + ssh.port;
 const sameServer = (left, right) => left?.vps === right?.vps && left?.ssh?.port === right?.ssh?.port;
 const sameProject = (left, right) => left.app === right.app && left.repository === right.repository;
-const call = (server, operation, data) => teamCall(server.vps, server.ssh, operation, data);
+const call = (server, operation, data, timeout) => teamCall(server.vps, server.ssh, operation, data, timeout);
 const labelEnv = (entry, env) => entry.plan.app + ' · ' + env.name;
 const appTarget = (plan, env) => plan.app + '-' + env.name;
 const shortFingerprint = hex => 'SHA256:' + Buffer.from(hex, 'hex').toString('base64').replace(/=+$/, '');
@@ -22,6 +23,7 @@ const validPort = value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Numb
 function cacheEntry(project, entry, { vps, ssh }) {
   applySharedPlan(project, JSON.stringify(entry.plan), vps, ssh);
   project.plan.teamRevision = entry.revision;
+  project.plan.teamArchived = entry.archived ?? [];
   project.plan.teamPermissions = entry.permissions;
   project.shared.revision = entry.revision;
   // Named access is authorized on the VPS, including imported projects.
@@ -34,7 +36,7 @@ function cacheEntry(project, entry, { vps, ssh }) {
 export function refreshTeamProject(project) {
   const plan = project.plan;
   const entry = call(plan, 'list').find(item => sameProject(item.plan, plan));
-  if (!entry) throw new Error('This account no longer has access to this project.');
+  if (!entry) throw new Error('No active environments are available to this account. Check access or restore an archived environment.');
   return cacheEntry(project, entry, plan);
 }
 
@@ -51,6 +53,15 @@ export function canTeam(plan, env, ability) {
 export function saveTeamEnvironment(project, env) {
   const plan = project.plan;
   call(plan, 'save', {
+    target: appTarget(plan, env), revision: plan.teamRevision,
+    environment: sharedPlan({ ...plan, environments: [env] }).environments[0]
+  });
+  refreshTeamProject(project);
+}
+
+export function addTeamEnvironment(project, env) {
+  const plan = project.plan;
+  call(plan, 'add-environment', {
     target: appTarget(plan, env), revision: plan.teamRevision,
     environment: sharedPlan({ ...plan, environments: [env] }).environments[0]
   });
@@ -203,13 +214,94 @@ export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }
     status('ok', user + ' · ' + selected + ' · ' + role);
   }
 
+  async function lifecycle() {
+    if (me.lifecycle !== 1) {
+      console.log('Upgrade the VPS helper first through Access → Set up or upgrade a team server.');
+      return;
+    }
+    const entries = call(server, 'lifecycle-list');
+    if (!entries.length) {
+      console.log('No migrated projects. Migrate a saved project first.');
+      return;
+    }
+    const labels = entries.map(entry => entry.plan.app + ' · ' + entry.plan.repository);
+    const choice = await pick('Project', [...labels, 'Back'], 'Back');
+    if (choice === 'Back') return;
+    const entry = entries[labels.indexOf(choice)];
+    const plan = { ...entry.plan, vps: server.vps, ssh: server.ssh };
+    const environments = Object.entries(entry.statuses);
+    const scopes = environments.map(([name, state]) => name + ' · ' + state);
+    if (environments.length > 1 && environments.length === plan.environments.length) scopes.push('Entire project');
+    const scope = await pick('Scope', [...scopes, 'Back'], 'Back');
+    if (scope === 'Back') return;
+    const name = scope === 'Entire project' ? 'all' : environments[scopes.indexOf(scope)][0];
+    const selected = plan.environments.filter(env => name === 'all' || name === env.name);
+    const states = selected.map(env => entry.statuses[env.name]);
+    const actions = [];
+    if (!states.includes('deleting') && !states.every(state => state === 'archived')) actions.push('Archive');
+    if (states.every(state => state === 'archived')) actions.push('Restore archived settings');
+    actions.push('Permanently delete', 'Back');
+    const action = await pick('Action', actions, 'Back');
+    if (action === 'Back') return;
+    const operation = action === 'Archive' ? 'archive' : action === 'Permanently delete' ? 'delete' : 'restore';
+    const label = name === 'all' ? plan.app : plan.app + '/' + name;
+    let backup = false;
+    let confirmation;
+    let cleanup = false;
+    if (operation === 'delete') {
+      console.log('  This stops the selected deployment and deletes its VPS files, env values, managed volumes, routes and keys.');
+      backup = await yes('Keep a root-only backup on the VPS', 'y');
+      cleanup = await yes('Also remove Launchpad’s GitHub workflow and environment secrets', 'n',
+        'Requires GitHub repository permissions. Your source code and DNS stay in place.');
+      confirmation = await ask('Type ' + label + ' to permanently delete, or type cancel', '',
+        value => value === label || value === 'cancel');
+      if (confirmation === 'cancel' && confirmation !== label) return;
+    } else {
+      const hint = operation === 'archive'
+        ? 'Stops the selected deployment and blocks push-to-deploy. Runtime files and managed volumes are kept.'
+        : 'Restores access and the saved settings. Run deploy to start the app again.';
+      if (!(await yes(action + ' for ' + label, 'n', hint))) return;
+    }
+    console.log('  Updating ' + label + ' on the VPS. Backups and container shutdown can take a few minutes.');
+    const result = call(server, operation, { app: plan.app, environment: name, revision: entry.revision, confirmation, backup }, 30 * 60_000);
+    if (operation === 'delete') {
+      const remaining = call(server, 'list').find(entry => sameProject(entry.plan, plan));
+      for (const item of projects.filter(item => sameServer(item.plan, server) && sameProject(item.plan, plan))) {
+        if (!item.plan.ssh.team || item.plan.ssh.user !== server.ssh.user) continue;
+        for (const env of selected) {
+          delete item.releases?.[env.name];
+          delete item.actions?.[env.name];
+        }
+        if (remaining) cacheEntry(item, remaining, server);
+        else deleteProject(item.id);
+      }
+    }
+    status('ok', label + ' · ' + ({ delete: 'deleted', archive: 'archived', restore: 'ready to deploy' })[operation]);
+    for (const path of result.backups) console.log('  VPS backup ' + path);
+    if (cleanup) {
+      for (const env of selected) {
+        try {
+          removeActions(plan, env);
+          status('ok', 'Removed Launchpad GitHub settings for ' + env.name + '.');
+        } catch (error) {
+          status('warn', 'GitHub cleanup for ' + env.name + ' is pending. ' + error.message);
+          process.exitCode = 1;
+        }
+      }
+    }
+  }
+
   for (;;) {
     heading('Team server', serverLabel(server));
     const options = ['Sync a project', 'Migrate a saved project', 'Approve a join request',
       'List members', 'Grant project access', 'Revoke environment access', 'Revoke a device key',
-      'Remove member', 'View access audit', 'Retire this laptop’s legacy key', 'Retire legacy personal deploy keys', 'Back'];
+      'Remove member', 'View access audit', 'Archive, restore or delete a project', 'Retire this laptop’s legacy key', 'Retire legacy personal deploy keys', 'Back'];
     const action = await pick('Action', options, 'Back');
     if (action === 'Back') return;
+    if (action === 'Archive, restore or delete a project') {
+      await lifecycle();
+      continue;
+    }
     if (action === 'Sync a project') {
       await sync(server);
       continue;

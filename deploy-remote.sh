@@ -35,6 +35,8 @@ done
 
 exec 9>/run/lock/vps-launchpad.lock
 flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it finishes." >&2; exit 1; }
+[[ ! -f /usr/local/lib/vps-launchpad/blocked-targets/$project ]] ||
+  { echo "This environment is archived or deleted." >&2; exit 1; }
 
 work=$(mktemp -d)
 image="$project:$commit-${work##*.}"

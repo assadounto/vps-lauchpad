@@ -248,7 +248,7 @@ prepare_proxy() {
   elif command -v nginx >/dev/null && systemctl is-active --quiet nginx &&
        ss -Hltnp '( sport = :80 or sport = :443 )' | grep -F '"nginx"' >/dev/null; then
     prepare_nginx || return 1
-    if [[ ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ]]; then
+    if [[ ${proxy_existing_only:-0} != 1 && ( ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ) ]]; then
       if [[ -z $tls_email ]]; then
         echo "Nginx needs an HTTPS certificate for $domain." >&2
         return 42
@@ -256,6 +256,10 @@ prepare_proxy() {
     fi
     return 0
   else
+    if [[ ${proxy_existing_only:-0} == 1 ]]; then
+      echo "The proxy that owns this route is unavailable. Restore its service and retry." >&2
+      return 1
+    fi
     local listeners
     listeners=$(ss -Hltnp '( sport = :80 or sport = :443 )') || return 1
     if [[ -n $listeners ]] || (( ${#docker_web_ports[@]} > 0 )); then

@@ -10,8 +10,9 @@ const portScript = readFileSync(new URL('./vps-ports.sh', import.meta.url), 'utf
 const envSource = readFileSync(new URL('./env-source.sh', import.meta.url), 'utf8');
 const withPortCheck = script => script.replace('# __LAUNCHPAD_PORT_CHECK__', () => portScript)
   .replace('# __LAUNCHPAD_ENV_SOURCE__', () => envSource);
+const serverHelpers = readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8');
 const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8'))
-  .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8'))
+  .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers)
   .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
 
 const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8'));
@@ -19,6 +20,8 @@ const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', im
 export const teamFiles = {
   'deploy-remote.sh': remoteScript,
   'manage-remote.sh': manageScript,
+  'lifecycle-remote.sh': readFileSync(new URL('./lifecycle-remote.sh', import.meta.url), 'utf8')
+    .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers),
   'team-server.py': readFileSync(new URL('./team-server.py', import.meta.url), 'utf8'),
   'enroll-remote.sh': readFileSync(new URL('./enroll-remote.sh', import.meta.url), 'utf8')
 };

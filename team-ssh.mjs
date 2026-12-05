@@ -139,9 +139,9 @@ export function teamArgs(vps, ssh) {
     '-i', teamKey(vps, ssh), '-p', String(ssh.port), '-l', ssh.user, '--', vps, 'launchpad-team'];
 }
 
-export function teamCall(vps, ssh, operation, fields = {}) {
+export function teamCall(vps, ssh, operation, fields = {}, timeout = 30_000) {
   const result = spawnSync('ssh', teamArgs(vps, ssh), {
-    input: JSON.stringify({ ...fields, operation }) + '\n', encoding: 'utf8', timeout: 30_000,
+    input: JSON.stringify({ ...fields, operation }) + '\n', encoding: 'utf8', timeout,
     maxBuffer: 4 * 1024 * 1024
   });
   return JSON.parse(sshOutput(result, 'Could not complete the named SSH operation.'));

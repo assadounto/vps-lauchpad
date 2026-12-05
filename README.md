@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.12.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.13.0**.
 
 ## Table of contents
 
@@ -22,6 +22,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 14. [Current scope and verification](#current-scope-and-verification)
 15. [Share project settings through the VPS](#share-project-settings-through-the-vps)
 16. [Team access and migration](#team-access-and-migration)
+17. [Archive, restore, or delete a VPS project](#archive-restore-or-delete-a-vps-project)
 
 ## Requirements
 
@@ -314,3 +315,18 @@ In `access`, use **Revoke environment access**, **Revoke a device key**, or **Re
 4. **Retire this laptop’s legacy key** removes only the legacy public key generated on your machine. Once every registered target has migrated, **Retire legacy personal deploy keys** removes the remaining shared personal keys on the VPS. GitHub Actions keys are kept.
 
 Run the server authorization regression checks with `python3 test-team-server.py`.
+
+
+## Archive, restore, or delete a VPS project
+
+Update the CLI, then run `vps-launchpad access` → **Set up or upgrade a team server** once to install the new VPS helper. Reopen the server as its Server Owner and choose **Archive, restore or delete a project**. Select development, production, or the entire project.
+
+| Action | Effect |
+| --- | --- |
+| Archive | Blocks deploy access and CI for the selected target, removes the managed proxy route, and takes its Compose stack down. Keeps the plan, environment files, and PostgreSQL and Redis volumes. |
+| Restore archived settings | Re-enables the saved plan and access after checking for hostname or port conflicts. Run `deploy` to bring the app back online. |
+| Permanently delete | Removes the selected project's VPS files, managed volumes, launchpad release image tags, environment grants, and deploy keys. Type the displayed project or environment name to confirm. You can opt into an offline, root-only backup under `/var/lib/vps-launchpad/backups/`. The backup contains secrets and should be handled as sensitive data. |
+
+If cleanup fails, the affected target stays blocked. Read the command output, resolve the VPS error, and retry the same operation. Other environments and projects keep their own routes and data. After deleting one environment, the owner can add it again from the remaining project's setup. After deleting the entire project, create a new project through setup. Configure fresh app variables and GitHub Actions credentials.
+
+You can also choose to remove the generated workflow and its Launchpad environment secrets from GitHub during permanent deletion. Launchpad checks that the workflow matches its generated version before deleting it. The GitHub source repository and DNS records stay in place. Shared proxy services and their certificate storage stay available. Use **Delete a saved project** in setup when you only want to remove a local plan.

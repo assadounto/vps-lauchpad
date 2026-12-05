@@ -128,6 +128,72 @@ class TeamAccessTest(unittest.TestCase):
         self.owner("retire-legacy")
         self.assertEqual(authorized.read_text(), automation)
 
+    def lifecycle(self, operation, name="development", **fields):
+        entries = self.owner("lifecycle-list")
+        return self.owner(operation, app=self.app, environment=name, revision=entries[0]["revision"], **fields)
+
+    def test_archive_hides_one_environment_and_restore_reenables_it(self):
+        self.grant("deployer")
+        with patch.object(server, "deployment_lock", return_value=contextlib.nullcontext()), patch.object(server, "run") as script:
+            self.lifecycle("archive")
+            self.assertEqual(script.call_args.args[2:5], ("archive", self.app, "development"))
+            self.assertEqual(self.member("list"), [])
+            self.assertEqual([item["name"] for item in self.owner("list")[0]["plan"]["environments"]], ["production"])
+            with self.assertRaisesRegex(server.Denied, "archived"):
+                server.serve({"operation": "deploy"}, "github-actions", ci_target=self.dev, release=("a" * 40, ""))
+            self.lifecycle("restore")
+            self.assertFalse(server.blocked_path(self.dev).exists())
+            self.assertEqual([item["name"] for item in self.member("list")[0]["plan"]["environments"]], ["development"])
+
+    def test_delete_requires_exact_confirmation_and_revokes_ci_before_reuse(self):
+        self.grant("deployer")
+        authorized = server.ci_authorized()
+        authorized.parent.mkdir(parents=True)
+        development = server.ci_prefix(self.dev) + '" ssh-ed25519 old'
+        production = server.ci_prefix(self.prod) + '" ssh-ed25519 production'
+        authorized.write_text(development + "\n" + production + "\n")
+        (server.BASE / ("ci-" + self.dev)).write_text("legacy")
+        with patch.object(server, "deployment_lock", return_value=contextlib.nullcontext()), patch.object(server, "run") as script:
+            with self.assertRaisesRegex(server.Denied, "exact"):
+                self.lifecycle("delete", confirmation="wrong")
+            script.assert_not_called()
+            result = self.lifecycle("delete", confirmation=self.app + "/development", backup=True)
+            self.assertTrue(result["backups"][0].endswith(".tar.gz"))
+            self.assertEqual(authorized.read_text(), production + "\n")
+            self.assertFalse((server.BASE / ("ci-" + self.dev)).exists())
+            self.assertTrue(server.blocked_path(self.dev).exists())
+            self.assertEqual(self.member("list"), [])
+            entry = self.owner("list")[0]
+            self.owner("add-environment", target=self.dev, revision=entry["revision"],
+                       environment=self.plan["environments"][1])
+            self.assertFalse(server.blocked_path(self.dev).exists())
+            with self.assertRaisesRegex(server.Denied, "automation key has been replaced"):
+                server.serve({"operation": "deploy"}, "github-actions", ci_target=self.dev, release=("a" * 40, ""))
+
+    def test_delete_entire_project_and_publish_same_name(self):
+        with patch.object(server, "deployment_lock", return_value=contextlib.nullcontext()), patch.object(server, "run") as script:
+            self.lifecycle("delete", name="all", confirmation=self.app)
+            self.assertEqual(script.call_count, 2)
+            self.assertEqual(self.owner("list"), [])
+            self.owner("publish", plan=self.plan, revision="none")
+            self.assertEqual(len(self.owner("list")[0]["plan"]["environments"]), 2)
+            self.assertFalse(server.blocked_path(self.prod).exists())
+            self.assertFalse(server.blocked_path(self.dev).exists())
+
+    def test_cleanup_failure_keeps_target_blocked_until_retry(self):
+        self.grant("deployer")
+        with patch.object(server, "deployment_lock", return_value=contextlib.nullcontext()), patch.object(server, "run") as script:
+            script.side_effect = subprocess.CalledProcessError(1, "cleanup")
+            with self.assertRaisesRegex(server.Denied, "target is blocked"):
+                self.lifecycle("delete", confirmation=self.app + "/development")
+            self.assertEqual(self.owner("lifecycle-list")[0]["statuses"]["development"], "deleting")
+            self.assertEqual(self.member("list"), [])
+            with self.assertRaisesRegex(server.Denied, "fully archived"):
+                self.lifecycle("restore")
+            script.side_effect = None
+            self.lifecycle("delete", confirmation=self.app + "/development")
+            self.assertEqual(self.owner("lifecycle-list")[0]["statuses"], {"production": "active"})
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)

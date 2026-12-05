@@ -39,12 +39,20 @@ cat > "$work/dispatch" <<'DISPATCH'
 #!/usr/bin/env bash
 set -eu
 target=${SSH_ORIGINAL_COMMAND:-}
-if [[ $# == 1 ]]; then
-  [[ $target == "$1" && $target =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
-  exec sudo -n -- "/usr/local/lib/vps-launchpad/ci-$target"
-fi
+base=/usr/local/lib/vps-launchpad
 [[ $target =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
-[[ ! -f /usr/local/lib/vps-launchpad/legacy-personal-retired ]] || exit 1
+[[ ! -f $base/blocked-targets/$target ]] || { echo "This environment is archived or deleted." >&2; exit 1; }
+if [[ $# == 1 || $# == 2 ]]; then
+  [[ $target == "$1" ]] || exit 1
+  generation="$base/ci-generations/$target"
+  if [[ -f $generation ]]; then
+    [[ $# == 2 && $(cat -- "$generation") == "$2" ]] || exit 1
+  else
+    [[ $# == 1 ]] || exit 1
+  fi
+  exec sudo -n -- "$base/ci-$target"
+fi
+[[ ! -f $base/legacy-personal-retired ]] || exit 1
 exec sudo -n -- "/usr/local/lib/vps-launchpad/deploy-$target"
 DISPATCH
 
@@ -59,7 +67,7 @@ publish() {
 }
 publish "$work/dispatch" "$base/dispatch" 0755
 if [[ $project == init-team ]]; then exit 0; fi
-if [[ -f $base/legacy-personal-retired || -f $base/team-targets/$project ]]; then
+if [[ -f $base/legacy-personal-retired || -f $base/team-targets/$project || -f $base/blocked-targets/$project ]]; then
   echo "Use your named Launchpad SSH account for this operation." >&2
   exit 1
 fi

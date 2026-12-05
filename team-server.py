@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -248,6 +249,40 @@ def environment(plan, name):
     return next((env for env in plan["environments"] if env["name"] == name), None)
 
 
+def lifecycle_path(target):
+    return TEAM / "lifecycle" / (target + ".json")
+
+
+def lifecycle_state(target):
+    return load(lifecycle_path(target))
+
+
+def blocked_path(target):
+    return BASE / "blocked-targets" / target
+
+
+def generation_path(target):
+    return BASE / "ci-generations" / target
+
+
+def require_active(target):
+    require(not lifecycle_state(target) and not blocked_path(target).exists(),
+            "This environment is archived or being decommissioned.")
+
+
+@contextmanager
+def deployment_lock():
+    fd = os.open("/run/lock/vps-launchpad.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "a") as file:
+        details = os.fstat(fd)
+        require(stat.S_ISREG(details.st_mode) and details.st_uid == 0, "Invalid deployment lock file.")
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Denied("A deployment or env change is running. Retry after it finishes.") from None
+        yield
+
+
 def grant_for(member, target):
     return {"role": "owner", "extras": sorted(EXTRAS)} if member["owner"] else member["grants"].get(target)
 
@@ -272,34 +307,47 @@ def visible_plans(member):
             continue
         permissions = {env["name"]: grant_for(member, plan["app"] + "-" + env["name"])
                        for env in plan["environments"]}
-        visible = [env for env in plan["environments"] if permissions[env["name"]]]
+        visible = [env for env in plan["environments"] if permissions[env["name"]]
+                   and not lifecycle_state(plan["app"] + "-" + env["name"])]
         if visible:
+            archived = [env["name"] for env in plan["environments"]
+                        if lifecycle_state(plan["app"] + "-" + env["name"])]
             results.append({"plan": {**plan, "environments": visible},
+                            "archived": archived if member["owner"] else [],
                             "revision": revision(path),
-                            "permissions": {name: grant for name, grant in permissions.items() if grant}})
+                            "permissions": {env["name"]: permissions[env["name"]] for env in visible}})
     return results
 
 
-def check_allocations(plan):
+def check_allocations(plan, restoring=None):
     app = plan["app"]
     for env in plan["environments"]:
         owner = Path("/opt/apps") / app / env["name"] / ".launchpad-owner"
         if owner.is_file():
             require(owner.read_text().splitlines()[0] == plan["repository"],
                     "This app name belongs to another repository on the VPS.")
-    ports = {env["hostPort"] for env in plan["environments"]}
-    domains = {env["domain"] for env in plan["environments"]}
+    def reserved(target):
+        state = lifecycle_state(target)
+        return target == restoring or not state or state["state"] != "archived"
+
+    active = [env for env in plan["environments"] if reserved(app + "-" + env["name"])]
+    ports = {env["hostPort"] for env in active}
+    domains = {env["domain"] for env in active}
     for path in PROJECTS.glob("*.json"):
         if path.stem == app:
             continue
         for env in load(path)["environments"]:
+            if not reserved(path.stem + "-" + env["name"]):
+                continue
             require(env["hostPort"] not in ports, "That VPS port is reserved by another project.")
             require(env["domain"].lower() not in domains, "That hostname is reserved by another project.")
     for owner in Path("/opt/apps").glob("*/*/.launchpad-owner"):
         if owner.is_symlink() or owner.parent.is_symlink() or owner.parent.parent.is_symlink():
             continue
+        if not reserved(owner.parent.parent.name + "-" + owner.parent.name):
+            continue
         lines = owner.read_text().splitlines()
-        for env in plan["environments"]:
+        for env in active:
             if (owner.parent.parent.name, owner.parent.name) == (app, env["name"]):
                 continue
             require(len(lines) < 2 or lines[1].lower() != env["domain"],
@@ -342,16 +390,55 @@ def install_ci_bridge(target):
     with lock("enroll"):
         atomic(BASE / "team-targets" / target, "", 0o644)
         dest = BASE / ("ci-" + target)
-        if dest.is_file():
-            atomic(dest, "#!/bin/sh\nexec " + str(BASE / "team") + " ci " + target + "\n", 0o755)
+        if dest.is_file() and not generation_path(target).exists():
+            atomic(dest, ci_wrapper(target), 0o755)
+
+
+def activate_target(target, previous=None):
+    state = lifecycle_state(target)
+    if not previous and state and state["state"] == "deleting":
+        # A completed removal may have been interrupted after saving the new plan.
+        lifecycle_path(target).unlink(missing_ok=True)
+        state = None
+    install_ci_bridge(target)
+    if not state:
+        blocked_path(target).unlink(missing_ok=True)
+
+
+def ci_wrapper(target, generation=None):
+    suffix = " " + generation if generation else ""
+    return "#!/bin/sh\nexec " + str(BASE / "team") + " ci " + target + suffix + "\n"
+
+
+def ci_authorized():
+    return STATE / "deploy-user/.ssh/authorized_keys"
+
+
+def ci_prefix(target):
+    return 'restrict,command="/usr/local/lib/vps-launchpad/dispatch ' + target
+
+
+def ci_lines(target, lines):
+    prefix = ci_prefix(target)
+    return [line for line in lines if line.startswith(prefix + '" ') or line.startswith(prefix + ' ')]
+
+
+def ci_ready(target):
+    authorized = ci_authorized()
+    if not (BASE / ("ci-" + target)).is_file() or not authorized.is_file():
+        return False
+    lines = ci_lines(target, authorized.read_text().splitlines())
+    generation = generation_path(target)
+    suffix = " " + generation.read_text() if generation.exists() else ""
+    return any(line.startswith(ci_prefix(target) + suffix + '" ') for line in lines)
 
 
 def register_ci(target, key):
     key_id(key)
-    legacy_home = STATE / "deploy-user"
-    authorized = legacy_home / ".ssh" / "authorized_keys"
+    authorized = ci_authorized()
     require((BASE / "dispatch").is_file(), "Install the Launchpad deploy account first.")
-    prefix = 'restrict,command="/usr/local/lib/vps-launchpad/dispatch ' + target + '" '
+    generation = secrets.token_hex(16)
+    prefix = ci_prefix(target) + " " + generation + '" '
     with lock("enroll"):
         rule = Path("/etc/sudoers.d") / ("vps-launchpad-team-ci-" + target)
         policy = SOURCE_USER + " ALL=(root) NOPASSWD: " + str(BASE / ("ci-" + target)) + ' ""\n'
@@ -361,11 +448,122 @@ def register_ci(target, key):
             os.chmod(check.name, 0o440)
             run("visudo", "-cf", check.name)
         dest = BASE / ("ci-" + target)
-        atomic(dest, "#!/bin/sh\nexec " + str(BASE / "team") + " ci " + target + "\n", 0o755)
+        atomic(dest, ci_wrapper(target, generation), 0o755)
         atomic(rule, policy, 0o440)
+        atomic(generation_path(target), generation, 0o644)
         lines = authorized.read_text().splitlines() if authorized.exists() else []
-        atomic(authorized, "".join(line + "\n" for line in lines if not line.startswith(prefix))
+        atomic(authorized, "".join(line + "\n" for line in lines if line not in ci_lines(target, [line]))
                + prefix + key + "\n", 0o644)
+
+
+def revoke_target(target):
+    with lock("enroll"):
+        authorized = ci_authorized()
+        if authorized.exists():
+            lines = authorized.read_text().splitlines()
+            remove = set(ci_lines(target, lines))
+            atomic(authorized, "".join(line + "\n" for line in lines if line not in remove), 0o644)
+        # Keep an epoch marker so already authenticated SSH sessions using the
+        # old forced command cannot pick up new credentials after recreation.
+        atomic(generation_path(target), secrets.token_hex(16), 0o644)
+        for name in ("ci-", "deploy-"):
+            (BASE / (name + target)).unlink(missing_ok=True)
+        policy = Path("/etc/sudoers.d")
+        for name in ("vps-launchpad-", "vps-launchpad-team-ci-"):
+            (policy / (name + target)).unlink(missing_ok=True)
+
+
+def lifecycle_projects():
+    entries = []
+    for path in sorted(PROJECTS.glob("*.json")):
+        plan = load(path)
+        statuses = {}
+        for env in plan["environments"]:
+            target = plan["app"] + "-" + env["name"]
+            if (BASE / "team-targets" / target).is_file():
+                statuses[env["name"]] = (lifecycle_state(target) or {}).get("state", "active")
+        if statuses:
+            entries.append({"plan": plan, "statuses": statuses, "revision": revision(path)})
+    return entries
+
+
+def change_lifecycle(operation, actor, members, request):
+    path = plan_path(request.get("app"))
+    require_current(path, request.get("revision"))
+    plan = load(path)
+    require(plan is not None, "The project no longer exists.")
+    app = plan["app"]
+    name = request.get("environment")
+    require(name in (*ENVIRONMENTS, "all"), "Select a valid environment.")
+    chosen = plan["environments"] if name == "all" else [environment(plan, name)]
+    require(all(chosen), "Unknown environment.")
+    if operation == "delete":
+        label = app if name == "all" else app + "/" + name
+        require(request.get("confirmation") == label, "Type the exact project or environment name to delete it.")
+    backup_requested = request.get("backup") is True
+    backups = []
+    with deployment_lock():
+        targets = []
+        for env in chosen:
+            target = app + "-" + env["name"]
+            state = lifecycle_state(target)
+            require((BASE / "team-targets" / target).is_file(),
+                    "Migrate the environment to named access before decommissioning.")
+            directory = Path("/opt/apps") / app / env["name"]
+            require(not (directory / ".pending").exists(), "Finish deployment recovery before removing this environment.")
+            if operation == "restore":
+                require(state and state["state"] == "archived", "Only a fully archived environment can be restored.")
+            elif operation == "archive":
+                require(not state or state["state"] != "deleting", "A permanent deletion started. Retry that deletion.")
+            targets.append((env, target, state))
+        for env, target, state in targets:
+            if operation == "restore":
+                check_allocations(plan, restoring=target)
+                blocked_path(target).unlink(missing_ok=True)
+                lifecycle_path(target).unlink()
+                audit(actor, operation, "saved", target=target)
+                continue
+            if operation == "archive" and state and state["state"] == "archived":
+                continue
+            data = {"state": "deleting" if operation == "delete" else "archiving"}
+            backup = (state or {}).get("backup", "")
+            if backup_requested and not backup:
+                require(not state or state["state"] != "deleting",
+                        "Deletion already started without a backup. Retry without a backup.")
+                backup = str(STATE / "backups" / (target + "-" + secrets.token_hex(6) + ".tar.gz"))
+            if backup:
+                data["backup"] = backup
+            save(lifecycle_path(target), data)
+            atomic(blocked_path(target), "", 0o644)
+            for user in members:
+                close_logs(user, target)
+            audit(actor, operation, "started", target=target)
+            try:
+                run("bash", str(ASSETS / "lifecycle-remote.sh"), operation, app, env["name"], plan["repository"],
+                    env["domain"], str(env["hostPort"]), str(env.get("appPort", plan["appPort"])),
+                    backup, json.dumps({**plan, "environments": [env]}, separators=(",", ":")))
+            except subprocess.CalledProcessError:
+                audit(actor, operation, "incomplete", target=target)
+                raise Denied("Cleanup stopped for " + target + ". The target is blocked. Resolve the VPS error and retry.") from None
+            if backup:
+                backups.append(backup)
+                print("Backup saved on the VPS: " + backup, file=sys.stderr, flush=True)
+            if operation == "delete":
+                revoke_target(target)
+                for entry in members.values():
+                    entry["grants"].pop(target, None)
+                save(TEAM / "members.json", members)
+                plan["environments"] = [item for item in plan["environments"] if item["name"] != env["name"]]
+                if plan["environments"]:
+                    save(path, plan)
+                else:
+                    path.unlink(missing_ok=True)
+                lifecycle_path(target).unlink(missing_ok=True)
+                # Keep the public block until the owner publishes a new environment.
+            else:
+                save(lifecycle_path(target), {"state": "archived"})
+            audit(actor, operation, "completed", target=target)
+    return {"backups": backups}
 
 
 def log_sessions():
@@ -396,6 +594,10 @@ def owner_operation(operation, data, actor, members):
     require(members[actor]["owner"], "Server Owner access is required.")
     if operation == "members":
         return members
+    if operation == "lifecycle-list":
+        return lifecycle_projects()
+    if operation in {"archive", "restore", "delete"}:
+        return change_lifecycle(operation, actor, members, data)
     if operation == "audit":
         from collections import deque
         path = TEAM / "audit.jsonl"
@@ -452,6 +654,7 @@ def owner_operation(operation, data, actor, members):
     app, env = split_target(target)
     plan = load(plan_path(app))
     require(plan is not None and environment(plan, env) is not None, "Unknown environment.")
+    require_active(target)
     require(not member["owner"], "Server Owners already have access to all environments.")
     if operation == "grant":
         role = data.get("role")
@@ -524,7 +727,7 @@ def github_source(repo, branch, token):
         raise Denied("The VPS could not download the configured branch from GitHub. Check repo access and VPS connectivity.") from None
 
 
-def run_target(operation, env, plan, args, actor, target, fingerprint=None, expected=None):
+def run_target(operation, env, plan, args, actor, target, fingerprint=None, expected=None, ci_generation=None):
     health = env.get("healthPath", "/health")
     if operation == "deploy":
         first, email = args
@@ -532,8 +735,13 @@ def run_target(operation, env, plan, args, actor, target, fingerprint=None, expe
 
         def apply_release(commit, source):
             with lock("team"), lock("projects"):
+                require_active(target)
                 show_output = fingerprint is None
-                if fingerprint is not None:
+                if fingerprint is None:
+                    generation = generation_path(target)
+                    require(ci_generation == (generation.read_text() if generation.exists() else None),
+                            "This automation key has been replaced.")
+                else:
                     current = account_db().get(actor)
                     require(current and fingerprint in current["keys"], "This SSH key has been revoked.")
                     grant = authorize(current, target, "deploy")
@@ -564,6 +772,7 @@ def run_target(operation, env, plan, args, actor, target, fingerprint=None, expe
             payload.extend(chunk)
             require(len(payload) <= 1024 * 1024, "Environment input exceeds the maximum size.")
         with lock("team"), lock("projects"):
+            require_active(target)
             current = account_db().get(actor)
             require(current and fingerprint in current["keys"], "This SSH key has been revoked.")
             authorize(current, target, "secrets")
@@ -578,6 +787,7 @@ def run_target(operation, env, plan, args, actor, target, fingerprint=None, expe
         return result
     # Register long-lived container log sessions under the same lock used by revocation.
     with lock("team"):
+        require_active(target)
         current = account_db().get(actor)
         require(current and fingerprint in current["keys"], "This SSH key has been revoked.")
         authorize(current, target, "logs")
@@ -597,21 +807,25 @@ def run_target(operation, env, plan, args, actor, target, fingerprint=None, expe
             os.killpg(child.pid, signal.SIGTERM)
 
 
-OWNER_OPS = {"members", "approve", "grant", "ungrant", "revoke-key", "remove", "audit", "retire-legacy", "retire-device"}
+OWNER_OPS = {"members", "approve", "grant", "ungrant", "revoke-key", "remove", "audit", "retire-legacy",
+             "retire-device", "lifecycle-list", "archive", "restore", "delete"}
 
 
-def serve(request, actor, fingerprint=None, ci_target=None, release=None):
+def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     operation = request.get("operation")
     target = ci_target or request.get("target")
     with lock("team"), lock("projects"):
         if ci_target:
+            generation = generation_path(ci_target)
+            require(ci_generation == (generation.read_text() if generation.exists() else None),
+                    "This automation key has been replaced.")
             member = {"owner": False, "grants": {target: {"role": "deployer", "extras": []}}}
         else:
             members = account_db()
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"]}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:
@@ -636,10 +850,27 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None):
             check_allocations(plan)
             save(path, plan)
             for env in plan["environments"]:
-                install_ci_bridge(plan["app"] + "-" + env["name"])
+                target = plan["app"] + "-" + env["name"]
+                activate_target(target, previous=old and environment(old, env["name"]))
             audit(actor, operation, "saved", target=plan["app"])
             return {"revision": revision(path)}
         app, name = split_target(target)
+        if operation == "add-environment":
+            require(member["owner"], "Server Owner access is required.")
+            path = plan_path(app)
+            require_current(path, request.get("revision"))
+            plan = load(path)
+            require(plan is not None and not environment(plan, name), "This environment is already configured.")
+            candidate = request.get("environment")
+            require(isinstance(candidate, dict) and candidate.get("name") == name, "Invalid environment settings.")
+            plan["environments"].append(candidate)
+            plan = normalize_plan(plan)
+            check_allocations(plan, restoring=target)
+            activate_target(target)
+            save(path, plan)
+            audit(actor, operation, "saved", target=target)
+            return {"revision": revision(path)}
+        require_active(target)
         path = plan_path(app)
         shared = load(path)
         require(shared is not None, "This project has not been published to this VPS.")
@@ -648,6 +879,9 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None):
         require(env is not None, "Unknown environment.")
         if operation == "save":
             return save_environment(member, actor, target, path, request)
+        if operation == "ci-status":
+            authorize(member, target, "actions")
+            return ci_ready(target)
         if operation == "ci-key":
             authorize(member, target, "actions")
             require(env.get("actions"), "Enable push-to-deploy in the saved settings first.")
@@ -665,7 +899,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None):
                 require_current(path, request.get("revision"))
     settings = [app, name, env["domain"], str(env["hostPort"]),
                 str(env.get("appPort", shared["appPort"])), shared["repository"]]
-    return run_target(operation, env, settings, release, actor, target, fingerprint, selected_revision)
+    return run_target(operation, env, settings, release, actor, target, fingerprint, selected_revision, ci_generation)
 
 
 def main():
@@ -681,16 +915,18 @@ def main():
             save(TEAM / "members.json", members)
             audit(data["user"], "bootstrap", "owner enrolled")
         return 0
-    require(len(sys.argv) == 3, "Invalid team helper invocation.")
-    mode, identity_arg = sys.argv[1:]
+    require(len(sys.argv) in (3, 4), "Invalid team helper invocation.")
+    mode, identity_arg = sys.argv[1:3]
     actor = os.environ.get("SUDO_USER", "")
     if mode == "ci":
         require(actor == SOURCE_USER, "This command is reserved for GitHub Actions.")
         split_target(identity_arg)
         commit, email = line(64), line(256)
         require(matches(COMMIT, commit) and not email, "Invalid CI release.")
-        return serve({"operation": "deploy"}, "github-actions", ci_target=identity_arg, release=(commit, ""))
-    require(mode == "entry" and matches(ACCOUNT, actor) and re.fullmatch(r"[0-9a-f]{64}", identity_arg),
+        generation = sys.argv[3] if len(sys.argv) == 4 else None
+        return serve({"operation": "deploy"}, "github-actions", ci_target=identity_arg,
+                     release=(commit, ""), ci_generation=generation)
+    require(len(sys.argv) == 3 and mode == "entry" and matches(ACCOUNT, actor) and re.fullmatch(r"[0-9a-f]{64}", identity_arg),
             "A named SSH member is required.")
     request = json.loads(line(32768))
     require(isinstance(request, dict) and isinstance(request.get("operation"), str), "Invalid request.")

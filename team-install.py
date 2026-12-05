@@ -23,7 +23,7 @@ fcntl.flock(lock, fcntl.LOCK_EX)
 base.mkdir(mode=0o755, parents=True, exist_ok=True)
 # Publish a complete set at once so running requests continue using their original files.
 directory = Path(tempfile.mkdtemp(prefix="team-release-", dir=base))
-for name in ("team-server.py", "deploy-remote.sh", "manage-remote.sh", "enroll-remote.sh"):
+for name in ("team-server.py", "deploy-remote.sh", "manage-remote.sh", "enroll-remote.sh", "lifecycle-remote.sh"):
     path = directory / name
     path.write_text(payload["files"][name])
     if name.endswith(".sh"):
