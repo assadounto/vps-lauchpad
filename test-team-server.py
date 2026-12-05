@@ -227,6 +227,13 @@ class TeamAccessTest(unittest.TestCase):
             self.owner("security-check", sshPort=2222)
             report.return_value.report.assert_called_once_with(2222)
 
+    def test_alert_settings_require_server_owner(self):
+        self.grant("maintainer", extras=["logs", "secrets", "actions"])
+        with patch.object(server, "diagnostic_asset") as alerts:
+            with self.assertRaisesRegex(server.Denied, "Server Owner"):
+                self.member("alerts-status")
+            alerts.assert_not_called()
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -344,6 +351,130 @@ class SecurityChecksTest(unittest.TestCase):
         with patch.object(self.security, "which", return_value="/usr/bin/apt-config"), patch.object(
                 self.security, "command", side_effect=[apt, "installed", "active"]):
             self.assertEqual(self.security.automatic_updates()[0]["level"], "ok")
+
+
+
+class AlertsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("team_alerts", Path(__file__).with_name("team-alerts.py"))
+        cls.alerts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.alerts)
+
+    def setUp(self):
+        self.scope = "sample-development"
+        self.config = {"bot": "LaunchpadDemoBot", "token": "123456:" + "a" * 32,
+                       "pairs": {}, "watches": {}, "chats": {}}
+        self.state = {}
+        self.scopes = {"host": "VPS disk usage", self.scope: "https://api.example.com/health"}
+        self.persist = lambda: None
+
+    def configure(self, operation, request):
+        return self.alerts.configure(operation, request, self.config, self.state, self.scopes,
+                                     self.persist, None, Path("/missing-launchpad-audit.log"))
+
+    def test_telegram_chat_opt_in_and_approval(self):
+        with patch.object(self.alerts, "telegram", return_value={"url": ""}):
+            pair = self.configure("pair-start", {"scope": self.scope})
+        code = pair["code"]
+        candidates = [
+            {"update_id": 70, "message": {"date": self.config["pairs"][code]["created"],
+              "text": "/start wrong", "chat": {"id": 12, "type": "private", "first_name": "Other"}}},
+            {"update_id": 71, "message": {"date": self.config["pairs"][code]["created"],
+              "text": "/start@" + self.config["bot"] + " " + code,
+              "chat": {"id": -100123, "type": "supergroup", "title": "Development"}}}
+        ]
+        with patch.object(self.alerts, "telegram", return_value=candidates):
+            candidate = self.configure("pair-read", {"code": code})
+            self.assertEqual(candidate["id"], "-100123")
+            self.assertFalse(self.config["chats"])
+            with self.assertRaisesRegex(self.alerts.AlertError, "Verify the paired chat"):
+                self.configure("pair-approve", {"code": code, "chat": "12"})
+            self.configure("pair-approve", {"code": code, "chat": "-100123"})
+        self.assertEqual(self.config["chats"]["-100123"]["scopes"], [self.scope])
+        self.assertNotIn(code, self.config["pairs"])
+
+    def test_delivers_only_to_scope_and_deduplicates_until_recovery(self):
+        self.config["chats"] = {"10": {"scopes": [self.scope]}, "20": {"scopes": ["host"]}}
+        self.state["outbox"] = []
+        for time in (1, 2, 3, 4, 5):
+            self.alerts.transition(self.config, self.state, "health", self.scope, self.scope, True,
+                                   "Down", "Recovered", threshold=3, now=time)
+        self.assertEqual(len(self.state["outbox"]), 1)
+        self.assertEqual(self.state["outbox"][0]["chats"], ["10"])
+        self.alerts.transition(self.config, self.state, "health", self.scope, self.scope, False,
+                               "Down", "Recovered", threshold=3, now=6)
+        self.assertEqual([item["message"] for item in self.state["outbox"]], ["Down", "Recovered"])
+        self.configure("unsubscribe", {"chat": "10", "scope": self.scope})
+        with patch.object(self.alerts, "send") as send:
+            self.alerts.deliver(self.config, self.state, self.persist)
+        send.assert_not_called()
+
+    def test_disk_dwell_and_sender_backoff(self):
+        self.config["chats"] = {"10": {"scopes": ["host"]}}
+        self.state["outbox"] = []
+        for time in (100, 160, 220, 280, 340):
+            self.alerts.transition(self.config, self.state, "disk", "/", "host", True, "Full", "Recovered",
+                                   minimum_seconds=300, now=time)
+        self.assertEqual(self.state["outbox"], [])
+        self.alerts.transition(self.config, self.state, "disk", "/", "host", True, "Full", "Recovered",
+                               minimum_seconds=300, now=400)
+        original = self.state["outbox"][0]
+        with patch.object(self.alerts, "send", side_effect=self.alerts.WireError("Rate limited", 429, 90)):
+            self.alerts.deliver(self.config, self.state, self.persist)
+        self.assertEqual(original["attempts"], 1)
+        self.assertGreater(original["next"], 0)
+        self.assertEqual(original["chats"], ["10"])
+
+    def test_retry_keeps_recovery_after_failure_for_same_chat(self):
+        self.config["chats"] = {"10": {"scopes": [self.scope]}}
+        self.state["outbox"] = []
+        self.alerts.enqueue(self.config, self.state, self.scope, "Failed")
+        self.alerts.enqueue(self.config, self.state, self.scope, "Recovered")
+        self.state["outbox"][0]["next"] = 2 ** 40
+        with patch.object(self.alerts, "send") as send:
+            self.alerts.deliver(self.config, self.state, self.persist)
+        send.assert_not_called()
+
+    def test_external_check_accepts_public_dns_only_and_uses_pinned_address(self):
+        public = [(0, 0, 0, "", ("8.8.8.8", 443))]
+        private = [(0, 0, 0, "", ("10.0.0.7", 443))]
+        with patch.object(self.alerts.socket, "getaddrinfo", return_value=private), patch.object(
+                self.alerts.subprocess, "run") as curl:
+            self.assertFalse(self.alerts.probe("https://app.example.com/health"))
+            curl.assert_not_called()
+        with patch.object(self.alerts.socket, "getaddrinfo", return_value=public), patch.object(
+                self.alerts.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="200")) as curl:
+            self.assertTrue(self.alerts.probe("https://app.example.com/health"))
+            self.assertIn("app.example.com:443:8.8.8.8", curl.call_args.args[0])
+            self.assertNotIn("--location", curl.call_args.args[0])
+
+    def test_external_watcher_sends_alert_and_recovery_on_timer_ticks(self):
+        watch = "watch-123"
+        self.config["watches"][watch] = "https://app.example.com/health"
+        self.config["chats"] = {"10": {"scopes": [watch]}}
+        with patch.object(self.alerts, "probe", side_effect=[False, False, False, False, True]), patch.object(
+                self.alerts, "send") as send:
+            for _ in range(5):
+                self.alerts.tick(self.config, self.state, {}, Path("/"),
+                                 Path("/missing-launchpad-audit.log"), self.persist)
+        self.assertEqual(send.call_count, 2)
+        messages = [call.args[2] for call in send.call_args_list]
+        self.assertIn("Health check failed", messages[0])
+        self.assertIn("Health check recovered", messages[1])
+        self.assertIn("lastCheck", self.state)
+
+    def test_deploy_events_are_scoped_and_processed_once(self):
+        self.config["chats"] = {"10": {"scopes": [self.scope]}}
+        self.state["outbox"] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "audit.jsonl"
+            file.write_text("".join(json.dumps({"operation": "deploy", "target": self.scope, "result": outcome}) + "\n"
+                                    for outcome in ("started", "exit 42", "exit 1", "exit 1", "succeeded")))
+            self.alerts.recorded_deployments(self.config, self.state, self.scopes, file)
+            self.alerts.recorded_deployments(self.config, self.state, self.scopes, file)
+        self.assertEqual([item["message"] for item in self.state["outbox"]],
+                         ["Deployment failed · " + self.scope, "Deployment recovered · " + self.scope])
 
 
 if __name__ == "__main__":

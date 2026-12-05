@@ -18,6 +18,7 @@ import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, pub
 import { teamCall, validMember } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
 import { securityMenu } from './security.mjs';
+import { alertsMenu } from './alerts.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -64,9 +65,9 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-async function wizard(mode, showFiles, securityOnly) {
+async function wizard(mode, showFiles, securityOnly, alertsTask) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', monitor: 'Live VPS monitor', access: 'Team access' })[mode]);
+  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', monitor: 'Live VPS monitor', alerts: 'VPS alerts', access: 'Team access' })[mode]);
   console.log('  Press Enter to accept the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -225,6 +226,7 @@ async function wizard(mode, showFiles, securityOnly) {
     const openTeamMenu = setup => teamMenu({ ask, pick, yes, adminSession, projects, setup });
     if (mode === 'access') return await openTeamMenu(false);
     if (mode === 'monitor') return await monitorMenu({ pick, closePrompt: () => prompt.close() });
+    if (mode === 'alerts') return await alertsMenu({ ask, pick, secret, yes, task: alertsTask });
 
     let project = { answers: {}, releases: {} };
     if (mode === 'setup' || (mode !== 'preview' && projects.length)) {
@@ -1358,13 +1360,14 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--security', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--security', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'access', '--accept-acme-terms', ...(args[0] === 'alerts' ? ['test', 'status'] : [])].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
       '       vps-launchpad info | env | logs | doctor | scale | monitor | access\n' +
+      '       vps-launchpad alerts [setup | test | status]\n' +
       '       vps-launchpad doctor --security\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
@@ -1372,8 +1375,10 @@ try {
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'access'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, monitor, or access.');
+    const alertsTask = args[0] === 'alerts' ? args[1] : undefined;
+    const parsed = ['setup', 'test', 'status'].includes(alertsTask) ? [args[0], ...args.slice(2)] : args;
+    const modes = parsed.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'access'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, monitor, alerts, or access.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     const securityOnly = args.includes('--security');
@@ -1383,7 +1388,7 @@ try {
       showDns(dnsRecords(demo));
       showPlan(demo, showFiles);
     } else {
-      await wizard(mode, showFiles, securityOnly);
+      await wizard(mode, showFiles, securityOnly, alertsTask);
     }
   }
 } catch (error) {

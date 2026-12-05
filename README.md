@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.16.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.17.0**.
 
 ## Table of contents
 
@@ -26,6 +26,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 18. [Scale replicas on one VPS](#scale-replicas-on-one-vps)
 19. [Monitor VPS resources](#monitor-vps-resources)
 20. [Check VPS security](#check-vps-security)
+21. [Configure Telegram alerts](#configure-telegram-alerts)
 
 ## Requirements
 
@@ -64,6 +65,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad alerts`              | Set up Telegram alerts, approve chats, and manage background health checks.                    |
 | `vps-launchpad monitor`             | Inspect a saved VPS or watch its resources refresh live.                                         |
 | `vps-launchpad scale`               | Inspect app replicas and change their count on the current VPS.                                  |
 | `vps-launchpad access`              | Set up a named owner, onboard teammates, edit access, and view the VPS audit log.                |
@@ -371,3 +373,20 @@ The report checks:
 - APT unattended-upgrade scheduling and the server's reboot-required marker when supported. The schedule does not verify which security patches were installed.
 
 The check leaves SSH, firewall, update, and application settings untouched. It returns exit code 1 for high-priority findings. The existing **Deployment readiness** option remains available under `doctor`.
+
+
+## Configure Telegram alerts
+
+Update the CLI and upgrade the helper once per VPS using `access` → **Set up or upgrade a team server**. As the Server Owner, run `vps-launchpad alerts setup` and select a VPS. Create a dedicated bot with Telegram's @BotFather and enter the token at the hidden prompt. Launchpad verifies the bot, saves the token in a root-only VPS configuration file, and starts a systemd timer.
+
+Choose an environment or **VPS disk usage** and give the recipient the pairing link. They tap **Start** in the bot. For a group, add the bot and send the exact pairing command shown. Verify the returned chat before approving it. Pairing codes expire after ten minutes. Pair one chat at a time if you share a bot across multiple VPSs, since Telegram has a single update queue for that bot.
+
+Use `vps-launchpad alerts` to subscribe an approved chat to more scopes, remove subscriptions, pause checks, or add an external uptime watch. `vps-launchpad alerts test` sends a test message to a selected recipient, and `vps-launchpad alerts status` shows the timer, subscriptions, last check, and last delivery issue. Alert subscriptions are separate from a user's SSH grants.
+
+| Watch | When it alerts |
+| --- | --- |
+| Public HTTPS health | After three consecutive failed checks. A successful check sends a recovery message. |
+| VPS disk space | After usage reaches 85% and stays there for five minutes. The alert recovers once usage drops below 80%. |
+| Deployments | On a recorded failed CLI or GitHub Actions deployment for a subscribed environment. A later successful deploy closes the alert. |
+
+For uptime alerts when the app VPS goes completely offline, configure **Add external uptime watch** on a **different running VPS** and subscribe a chat to that watch. Enter the app's public HTTPS health URL. A watch on the app server itself needs that server to be online to notify you. No inbound Telegram webhook or port is required.

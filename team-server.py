@@ -552,6 +552,7 @@ def change_lifecycle(operation, actor, members, request):
                 print("Backup saved on the VPS: " + backup, file=sys.stderr, flush=True)
             if operation == "delete":
                 revoke_target(target)
+                remove_alert_scope(target)
                 for entry in members.values():
                     entry["grants"].pop(target, None)
                 save(TEAM / "members.json", members)
@@ -891,12 +892,77 @@ def monitor_server(actor, fingerprint, include_storage):
     return diagnostic_asset("monitor").snapshot(targets, STATE, include_storage)
 
 
+def remove_alert_scope(scope):
+    config_path = TEAM / "alerts.json"
+    if not config_path.exists():
+        return
+    with lock("alerts"):
+        config = load(config_path)
+        for entry in config["chats"].values():
+            entry["scopes"] = [key for key in entry["scopes"] if key != scope]
+        config["pairs"] = {code: link for code, link in config["pairs"].items() if link["scope"] != scope}
+        save(config_path, config)
+        path = TEAM / "alerts-state.json"
+        state = load(path, {})
+        for key in ("health", "deploy"):
+            state.get(key, {}).pop(scope, None)
+        if "outbox" in state:
+            state["outbox"] = [item for item in state["outbox"] if item["scope"] != scope]
+        save(path, state)
+
+
+def alert_environments():
+    environments = {}
+    with lock("projects"):
+        for file in PROJECTS.glob("*.json"):
+            plan = load(file)
+            for env in plan["environments"]:
+                app, name = plan["app"], env["name"]
+                target = app + "-" + name
+                directory = Path("/opt/apps") / app / name
+                if not lifecycle_state(target) and not blocked_path(target).exists() and (directory / "compose.yml").is_file():
+                    environments[target] = "https://" + env["domain"] + env.get("healthPath", "/health")
+    return environments
+
+
+def handle_alerts(action, request=None, actor=None, fingerprint=None):
+    if action != "tick":
+        with lock("team"):
+            require_owner_key(actor, fingerprint, "to manage VPS alerts")
+    alerts = diagnostic_asset("alerts")
+    config_path = TEAM / "alerts.json"
+    state_path = TEAM / "alerts-state.json"
+    audit_file = TEAM / "audit.jsonl"
+    environments = alert_environments()
+    with lock("alerts"):
+        config = load(config_path, {"chats": {}, "pairs": {}, "watches": {}})
+        state = load(state_path, {})
+        try:
+            if action == "tick":
+                alerts.tick(config, state, environments, STATE, audit_file, lambda: save(state_path, state))
+                return 0
+            scopes = {"host": "VPS disk usage", **environments, **config["watches"]}
+
+            def persist():
+                save(config_path, config)
+                save(state_path, state)
+
+            return alerts.configure(action, request, config, state, scopes, persist, atomic, audit_file)
+        except alerts.AlertError as error:
+            raise Denied(str(error)) from None
+
+
 def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     if request.get("operation") == "monitor" and not ci_target:
         return monitor_server(actor, fingerprint, request.get("storage") is True)
     operation = request.get("operation")
     if operation == "security-check" and not ci_target:
         return security_report(actor, fingerprint, request.get("sshPort"))
+    if not ci_target and operation.startswith("alerts-"):
+        action = operation.removeprefix("alerts-")
+        require(action in {"status", "setup", "pause", "resume", "test", "pair-start", "pair-read", "pair-approve",
+                           "subscribe", "unsubscribe", "forget", "watch-add", "watch-remove"}, "Unknown alerts operation.")
+        return handle_alerts(action, request, actor, fingerprint)
     target = ci_target or request.get("target")
     with lock("team"), lock("projects"):
         if ci_target:
@@ -909,7 +975,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:
@@ -999,6 +1065,9 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
 def main():
     os.umask(0o077)
     require(os.geteuid() == 0, "Launchpad team helper must run as root.")
+    if sys.argv[1:] == ["alerts-tick"]:
+        require(not os.environ.get("SUDO_USER"), "Reserved for the local alerts timer.")
+        return handle_alerts("tick")
     if sys.argv[1:] == ["bootstrap"]:
         require(not os.environ.get("SUDO_USER") or os.environ["SUDO_USER"] != SOURCE_USER,
                 "Server administrator access is required.")
