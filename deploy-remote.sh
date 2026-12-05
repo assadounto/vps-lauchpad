@@ -13,6 +13,7 @@ postgres=${9:-0}
 redis=${10:-0}
 prisma=${11:-0}
 project="$app-$environment"
+health_path=${LAUNCHPAD_HEALTH_PATH:-/health}
 directory="/opt/apps/$app/$environment"
 active="$directory/compose.yml"
 pending="$directory/.pending"
@@ -38,6 +39,7 @@ flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it fi
 work=$(mktemp -d)
 image="$project:$commit-${work##*.}"
 transaction=0
+summary=${LAUNCHPAD_DEPLOY_SUMMARY:-0}
 phase='VPS prerequisites'
 
 # __LAUNCHPAD_SERVER_HELPERS__
@@ -89,6 +91,9 @@ rollback() {
 cleanup() {
   status=$?
   if (( status != 0 && status != 42 && status != 43 )); then
+    if [[ $summary == 1 ]]; then
+      printf 'Deployment failed during %s (exit %s). Someone with Logs access can read the VPS deployment log.\n' "$phase" "$status" >&3
+    fi
     printf '[%s] Deployment failed during %s (exit %s).\n' "$(date -u +%FT%TZ)" "$phase" "$status" >&2
   fi
   if (( status != 0 && transaction )) && [[ -d $pending ]]; then
@@ -100,6 +105,9 @@ cleanup() {
   fi
   rm -rf -- "$work"
 }
+if [[ $summary == 1 ]]; then
+  exec 3>&1 > "$work/prerequisites.log" 2>&1
+fi
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -134,7 +142,12 @@ log="$directory/deploy.log"
 [[ ! -L $log ]] || { echo "Invalid deployment log path." >&2; exit 1; }
 if [[ -f $log ]]; then mv -fT -- "$log" "$directory/deploy.previous.log"; fi
 install -m 0600 /dev/null "$log"
-exec > >(tee -a -- "$log" 9>&-) 2>&1
+if [[ $summary == 1 ]]; then
+  cat -- "$work/prerequisites.log" > "$log"
+  exec >> "$log" 2>&1
+else
+  exec > >(tee -a -- "$log" 9>&-) 2>&1
+fi
 printf '[%s] Deploying %s at %s\n' "$(date -u +%FT%TZ)" "$project" "$commit"
 
 phase='interrupted deployment recovery'
@@ -328,7 +341,7 @@ phase='application startup and health check'
 compose "$active" up -d --remove-orphans
 healthy=0
 for ((attempt=1; attempt<=15; attempt++)); do
-  if curl --fail --silent --max-time 3 "http://127.0.0.1:$host_port/health" >/dev/null; then
+  if curl --fail --silent --max-time 3 "http://127.0.0.1:$host_port$health_path" >/dev/null; then
     healthy=1
     break
   fi
@@ -336,7 +349,7 @@ for ((attempt=1; attempt<=15; attempt++)); do
 done
 if (( ! healthy )); then
   compose "$active" logs --tail 30
-  echo "App did not respond successfully at /health." >&2
+  echo "App did not respond successfully at $health_path." >&2
   exit 1
 fi
 

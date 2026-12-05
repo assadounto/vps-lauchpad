@@ -8,6 +8,7 @@ host_port=$4
 repository=$6
 operation=$7
 project="$app-$environment"
+health_path=${LAUNCHPAD_HEALTH_PATH:-/health}
 directory="/opt/apps/$app/$environment"
 # __LAUNCHPAD_ENV_SOURCE__
 file="$directory/app.env"
@@ -164,7 +165,7 @@ if [[ $operation == info ]]; then
 
   if [[ -f $directory/compose.yml ]] && command -v curl >/dev/null; then
     response=$(curl --silent --max-time 3 --output /dev/null --write-out '%{http_code}' \
-      "http://127.0.0.1:$host_port/health") || response=unreachable
+      "http://127.0.0.1:$host_port$health_path") || response=unreachable
     printf 'VPS health        %s\n' "$response"
   fi
   shopt -s nullglob

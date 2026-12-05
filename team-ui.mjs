@@ -1,0 +1,329 @@
+import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { isHostname, normalizeHostname } from './dns.mjs';
+import { teamFiles } from './deploy.mjs';
+import { legacyPublicKey } from './deploy-ssh.mjs';
+import { applySharedPlan, planRevision, sharedPlan } from './server-projects.mjs';
+import { saveProject } from './projects.mjs';
+import { fingerprint, finishApproval, makeApproval, makeJoinRequest, pinHost, publicTeamKey, readJoinRequest,
+  saveServer, teamCall, teamServers, validMember, verifiedHostKeys } from './team-ssh.mjs';
+import { heading, status } from './terminal.mjs';
+
+const installer = readFileSync(new URL('./team-install.py', import.meta.url), 'utf8');
+const serverLabel = ({ vps, ssh }) => ssh.user + '@' + vps + ':' + ssh.port;
+const sameServer = (left, right) => left?.vps === right?.vps && left?.ssh?.port === right?.ssh?.port;
+const sameProject = (left, right) => left.app === right.app && left.repository === right.repository;
+const call = (server, operation, data) => teamCall(server.vps, server.ssh, operation, data);
+const labelEnv = (entry, env) => entry.plan.app + ' · ' + env.name;
+const appTarget = (plan, env) => plan.app + '-' + env.name;
+const shortFingerprint = hex => 'SHA256:' + Buffer.from(hex, 'hex').toString('base64').replace(/=+$/, '');
+const validPort = value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
+
+function cacheEntry(project, entry, { vps, ssh }) {
+  applySharedPlan(project, JSON.stringify(entry.plan), vps, ssh);
+  project.plan.teamRevision = entry.revision;
+  project.plan.teamPermissions = entry.permissions;
+  project.shared.revision = entry.revision;
+  // Named access is authorized on the VPS, including imported projects.
+  delete project.shared.imported;
+  delete project.pendingTeamPublish;
+  saveProject(project);
+  return project;
+}
+
+export function refreshTeamProject(project) {
+  const plan = project.plan;
+  const entry = call(plan, 'list').find(item => sameProject(item.plan, plan));
+  if (!entry) throw new Error('This account no longer has access to this project.');
+  return cacheEntry(project, entry, plan);
+}
+
+export function canTeam(plan, env, ability) {
+  if (!plan.ssh.team) return true;
+  const permission = plan.teamPermissions?.[env.name];
+  if (!permission) return false;
+  if (permission.role === 'owner') return true;
+  if (ability === 'edit') return permission.role === 'maintainer';
+  if (ability === 'deploy') return ['deployer', 'maintainer'].includes(permission.role);
+  return permission.extras.includes(ability);
+}
+
+export function saveTeamEnvironment(project, env) {
+  const plan = project.plan;
+  call(plan, 'save', {
+    target: appTarget(plan, env), revision: plan.teamRevision,
+    environment: sharedPlan({ ...plan, environments: [env] }).environments[0]
+  });
+  refreshTeamProject(project);
+}
+
+export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }) {
+  const bootstrap = 'Set up or upgrade a team server';
+  const request = 'Request to join a team';
+  const finish = 'Finish joining with an approval code';
+  const open = 'Open a saved team server';
+  const servers = teamServers();
+  const options = setup ? [bootstrap, request, finish, open, 'Back'] : [open, bootstrap, request, finish, 'Back'];
+  const choice = await pick('Team access', options, options[0]);
+  if (choice === 'Back') return;
+
+  async function connection(defaults = {}) {
+    const vps = normalizeHostname(await ask('VPS address', defaults.vps,
+      value => (isIP(value) && !value.includes('%')) || isHostname(value)));
+    const port = Number(await ask('SSH port', String(defaults.ssh?.port ?? 22), validPort));
+    return { vps, port };
+  }
+
+  async function memberConnection() {
+    const { vps, port } = await connection();
+    const user = await ask('Your Launchpad username', '', validMember,
+      { hint: 'Use a personal name, such as chris.' });
+    return { vps, ssh: { user, port, team: true } };
+  }
+
+  if (choice === request) {
+    const { vps, ssh } = await memberConnection();
+    const data = makeJoinRequest(vps, ssh);
+    console.log('Send your server owner this join request and confirm your key fingerprint directly.');
+    console.log(data.code);
+    console.log('Your SSH key fingerprint ' + data.fingerprint);
+    return;
+  }
+
+  async function sync(server) {
+    const entries = call(server, 'list');
+    if (!entries.length) {
+      console.log('No projects available. Ask the owner to grant access to an environment or publish a project.');
+      return;
+    }
+    const labels = entries.map(({ plan }) =>
+      plan.app + ' · ' + plan.repository + ' · ' + plan.environments.map(env => env.name).join(', '));
+    const selected = await pick('Project to sync', [...labels, 'Back'], labels[0]);
+    if (selected === 'Back') return;
+    const entry = entries[labels.indexOf(selected)];
+    const existing = projects.find(item => sameServer(item.plan, server) && sameProject(item.plan, entry.plan)
+      && item.plan.ssh.team && item.plan.ssh.user === server.ssh.user);
+    cacheEntry(existing ?? { releases: {} }, entry, server);
+    status('ok', "Project synced. Run vps-launchpad deploy or setup.");
+  }
+
+  if (choice === finish) {
+    const code = await ask('Approval code from your server owner', '', value => value.startsWith('LPAPPROVE1.'));
+    const approved = finishApproval(code, value => value);
+    const { vps, ssh, keys } = approved;
+    console.log('  Server ' + serverLabel(approved));
+    keys.forEach(key => console.log('  Server key ' + fingerprint(key)));
+    if (!(await yes('Trust the server keys sent by your owner', 'n',
+      'Confirm one of these fingerprints directly with the owner.'))) return;
+    pinHost(vps, ssh, keys);
+    const identity = call(approved, 'whoami');
+    if (identity.user !== ssh.user) throw new Error('The VPS reported a different SSH identity.');
+    saveServer(vps, ssh);
+    status('ok', 'SSH authenticated as ' + identity.user + '.');
+    await sync(approved);
+    return;
+  }
+
+  async function publish(server) {
+    const local = projects.filter(item => item.ready && sameServer(item.plan, server) && !item.plan.ssh.team);
+    if (!local.length) {
+      console.log('No local legacy projects for this server. Use setup to create a new project.');
+      return;
+    }
+    const labels = local.map(item => item.plan.app + ' · ' + item.plan.repository + ' · ' + item.id.slice(0, 8));
+    const selected = await pick('Project to migrate', [...labels, 'Back'], labels[0]);
+    if (selected === 'Back') return;
+    const item = local[labels.indexOf(selected)];
+    const existing = call(server, 'list').find(entry => entry.plan.app === item.plan.app);
+    if (existing && !sameProject(existing.plan, item.plan)) throw new Error('That app belongs to another repository.');
+    if (!(await yes('Use named access for ' + item.plan.app, 'n', existing
+      ? 'Launchpad will use the current VPS plan. Review any local-only edits first.'
+      : 'Launchpad will publish the saved local plan. The next deployment applies any settings that differ from the live app.'))) return;
+    call(server, 'publish', { revision: existing?.revision ?? 'none', plan: sharedPlan(existing?.plan ?? item.plan) });
+    const updated = call(server, 'list').find(entry => sameProject(entry.plan, item.plan));
+    cacheEntry(item, updated, server);
+    status('ok', 'Project migrated. Verify a named deployment before retiring old personal SSH keys.');
+  }
+
+  let selectedServer;
+  if (choice === bootstrap) {
+    const defaults = projects.find(item => item.plan?.vps)?.plan;
+    const { vps, port } = await connection(defaults);
+    const user = await ask('Your personal Launchpad username', 'rich', validMember);
+    const admin = await ask('Current VPS administrator', defaults?.ssh?.team ? 'root' : defaults?.ssh?.user ?? 'root',
+      value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
+    const ssh = { user, port, team: true };
+    selectedServer = await initializeTeamOwner(vps, ssh, admin, adminSession);
+  } else {
+    if (!servers.length) {
+      console.log('No team server is saved. Set up a server or finish joining one first.');
+      return;
+    }
+    const labels = servers.map(serverLabel);
+    const chosen = await pick('Server', [...labels, 'Back'], labels[0]);
+    if (chosen === 'Back') return;
+    selectedServer = servers[labels.indexOf(chosen)];
+  }
+
+  const server = selectedServer;
+  const me = call(server, 'whoami');
+  if (!me.owner) {
+    await sync(server);
+    return;
+  }
+
+  async function grant(user, revoke = false) {
+    const entries = call(server, 'list');
+    const targets = entries.flatMap(entry => entry.plan.environments.map(env => ({
+      target: appTarget(entry.plan, env), label: labelEnv(entry, env), branch: env.branch
+    })));
+    if (!targets.length) {
+      console.log('Publish a project before assigning an environment.');
+      return;
+    }
+    const selected = await pick('Environment', [...targets.map(item => item.label), 'Back'], targets[0].label);
+    if (selected === 'Back') return;
+    const { target, branch } = targets.find(item => item.label === selected);
+    if (revoke) {
+      if (await yes('Revoke ' + user + ' on ' + selected, 'n')) call(server, 'ungrant', { user, target });
+      return;
+    }
+    const role = await pick('Role', ['viewer', 'deployer', 'maintainer'], 'deployer');
+    const extras = [];
+    for (const capability of ['logs', 'secrets', 'actions']) {
+      if (await yes('Allow ' + capability, 'n')) extras.push(capability);
+    }
+    const branches = role === 'maintainer'
+      ? (await ask('Additional branches they can assign, comma-separated', '-', value =>
+        value === '-' || value.split(',').every(item => /^[A-Za-z0-9_./-]+$/.test(item.trim())),
+      { hint: 'The assigned branch is ' + branch + '. Enter keeps branch selection as it is.' }))
+        .split(',').map(item => item.trim()).filter(item => item !== '-')
+      : [];
+    call(server, 'grant', { user, target, role, extras, branches: [branch, ...branches] });
+    status('ok', user + ' · ' + selected + ' · ' + role);
+  }
+
+  for (;;) {
+    heading('Team server', serverLabel(server));
+    const options = ['Sync a project', 'Migrate a saved project', 'Approve a join request',
+      'List members', 'Grant project access', 'Revoke environment access', 'Revoke a device key',
+      'Remove member', 'View access audit', 'Retire this laptop’s legacy key', 'Retire legacy personal deploy keys', 'Back'];
+    const action = await pick('Action', options, 'Back');
+    if (action === 'Back') return;
+    if (action === 'Sync a project') {
+      await sync(server);
+      continue;
+    }
+    if (action === 'Migrate a saved project') {
+      await publish(server);
+      continue;
+    }
+    if (action === 'Approve a join request') {
+      const request = readJoinRequest(await ask('Join request', '', value => value.startsWith('LPJOIN1.')));
+      if (request.vps !== server.vps || request.port !== server.ssh.port) {
+        console.log('This request is for another VPS address or port.');
+        continue;
+      }
+      const keys = verifiedHostKeys(server.vps, server.ssh);
+      console.log('  ' + request.user + ' · ' + fingerprint(request.key));
+      if (!(await yes('Approve this verified key for ' + request.user, 'n',
+        'Confirm the key fingerprint directly with the intended teammate.'))) continue;
+      call(server, 'approve', { user: request.user, key: request.key });
+      if (await yes('Grant access to a project environment now', 'y')) await grant(request.user);
+      console.log('Send ' + request.user + ' this approval code and confirm the server fingerprint directly.');
+      console.log(makeApproval(request, keys));
+      keys.forEach(key => console.log('  Server key ' + fingerprint(key)));
+      continue;
+    }
+    if (action === 'View access audit') {
+      const rows = call(server, 'audit');
+      if (!rows.length) console.log('No audit entries yet.');
+      for (const row of rows) console.log([row.time, row.actor, row.operation, row.target, row.commit,
+        row.result, row.fields?.join(', ')].filter(Boolean).join(' · '));
+      continue;
+    }
+    if (action === 'Retire this laptop’s legacy key') {
+      const key = legacyPublicKey(server.vps, server.ssh.port);
+      if (!key) {
+        console.log('No legacy key found for this VPS on this laptop.');
+        continue;
+      }
+      if (await yes('Retire this laptop’s legacy key', 'n',
+        'Verify that named access works for the projects you manage on this machine.')) {
+        call(server, 'retire-device', { key });
+        status('ok', 'This laptop’s legacy key retired.');
+      }
+      continue;
+    }
+    if (action === 'Retire legacy personal deploy keys') {
+      if (await yes('Retire legacy personal deployment keys on this VPS', 'n',
+        'Verify that you have migrated and tested each personal deployment. GitHub Actions keys are kept.')) {
+        call(server, 'retire-legacy');
+        status('ok', 'Legacy personal deploy keys retired.');
+      }
+      continue;
+    }
+    const members = call(server, 'members');
+    const names = Object.keys(members).filter(name => Object.keys(members[name].keys).length);
+    if (action === 'List members') {
+      for (const name of names) {
+        const member = members[name];
+        const grants = Object.entries(member.grants).map(([target, access]) => target + ' ' + access.role);
+        console.log('  ' + name + ' · ' + (member.owner ? 'Server Owner' : grants.join(', ') || 'No environment access')
+          + ' · ' + Object.keys(member.keys).length + ' device key(s)');
+      }
+      continue;
+    }
+    const user = await pick('Member', [...names, 'Back'], 'Back');
+    if (user === 'Back') continue;
+    if (action === 'Grant project access' || action === 'Revoke environment access') {
+      await grant(user, action === 'Revoke environment access');
+    } else if (action === 'Remove member') {
+      if (await yes('Remove ' + user + ' from this VPS', 'n')) {
+        call(server, 'remove', { user });
+        status('ok', 'Access revoked for ' + user + '.');
+      }
+    } else {
+      const keys = Object.keys(members[user].keys);
+      const labels = keys.map(shortFingerprint);
+      const key = await pick('Device fingerprint', [...labels, 'Back'], 'Back');
+      if (key !== 'Back' && await yes('Revoke this device key', 'n')) {
+        call(server, 'revoke-key', { user, fingerprint: keys[labels.indexOf(key)] });
+        status('ok', 'Device key revoked.');
+      }
+    }
+  }
+}
+
+export async function chooseTeamServer(vps, pick) {
+  const saved = teamServers().filter(server => server.vps === vps);
+  if (!saved.length) return null;
+  const labels = saved.map(serverLabel);
+  const selected = await pick('Connection for this project', [...labels, 'Use legacy administrator setup'], labels[0]);
+  return saved[labels.indexOf(selected)] ?? null;
+}
+
+export function publishNewTeamProject(project) {
+  const plan = project.plan;
+  const existing = call(plan, 'list').find(entry => entry.plan.app === plan.app);
+  if (existing) {
+    if (!sameProject(existing.plan, plan) || planRevision(existing.plan) !== planRevision(plan)) {
+      throw new Error('That app already has different shared settings. Use access → Sync a project, or choose a different app name.');
+    }
+  } else {
+    call(plan, 'publish', { plan: sharedPlan(plan), revision: 'none' });
+  }
+  refreshTeamProject(project);
+}
+
+export async function initializeTeamOwner(vps, ssh, admin, adminSession) {
+  const key = publicTeamKey(vps, ssh, true);
+  await adminSession(vps, { user: admin, port: ssh.port }, (_run, _socket, install) => {
+    install(installer, { files: teamFiles, owner: { user: ssh.user, key } });
+  });
+  const server = { vps, ssh };
+  if (!call(server, 'whoami').owner) throw new Error('Could not verify the Server Owner SSH account.');
+  saveServer(vps, ssh);
+  status('ok', 'SSH verified as ' + ssh.user + ' · Server Owner.');
+  return server;
+}

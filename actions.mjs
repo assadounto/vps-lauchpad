@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { enrollManagement } from './deploy.mjs';
+import { verifiedHostKeys } from './team-ssh.mjs';
 
 function command(program, args, input, optional = false) {
   const result = spawnSync(program, args, { input, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
@@ -110,8 +111,8 @@ export function enableActions(plan, env) {
 
   const host = Number(plan.ssh.port) === 22 ? plan.vps : '[' + plan.vps + ']:' + plan.ssh.port;
   const knownHosts = join(homedir(), '.ssh', 'known_hosts');
-  const pinned = command('ssh-keygen', ['-F', host, '-f', knownHosts]);
-  const records = pinned.split(/\r?\n/).filter(line => line && !line.startsWith('#')).join('\n');
+  const records = plan.ssh.team ? verifiedHostKeys(plan.vps, plan.ssh).map(key => host + ' ' + key).join('\n')
+    : command('ssh-keygen', ['-F', host, '-f', knownHosts]).split(/\r?\n/).filter(line => line && !line.startsWith('#')).join('\n');
   if (!records) throw new Error('No verified host key found in ' + knownHosts + '. Connect using OpenSSH first.');
   const work = mkdtempSync(join(tmpdir(), 'launchpad-actions-'));
   try {

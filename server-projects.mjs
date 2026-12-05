@@ -18,6 +18,7 @@ export function sharedPlan(plan) {
       name: env.name, branch: env.branch, domain: env.domain,
       hostPort: env.hostPort, appPort: env.appPort ?? plan.appPort,
       ...(env.dnsAlias ? { dnsAlias: env.dnsAlias } : {}),
+      ...(env.healthPath ? { healthPath: env.healthPath } : {}),
       postgres: Boolean(env.postgres), redis: Boolean(env.redis),
       prisma: Boolean(env.prisma), actions: Boolean(env.actions)
     }))
@@ -37,6 +38,7 @@ export function readSharedPlan(raw, vps, ssh) {
         || typeof env.branch !== 'string' || !env.branch || /[\x00-\x20\x7f]/.test(env.branch)
         || typeof env.domain !== 'string' || !isHostname(env.domain)
         || (env.dnsAlias != null && (typeof env.dnsAlias !== 'string' || !isHostname(env.dnsAlias)))
+        || (env.healthPath != null && !/^\/(?!\/|.*\.\.)[A-Za-z0-9_./~-]{0,200}$/.test(env.healthPath))
         || !port(env.hostPort, 1024) || !port(env.appPort ?? value.appPort)) ||
       ['name', 'branch', 'domain', 'hostPort'].some(field =>
         new Set(value.environments.map(env => env[field])).size !== value.environments.length)) {
@@ -90,7 +92,23 @@ export async function withServerAdmin(vps, ssh, action) {
       }
       return result.stdout.trimEnd();
     };
-    return await action(run, socket);
+    const installTeam = (script, payload) => {
+      const prerequisites = 'set -eu\n'
+        + 'if ! command -v python3 >/dev/null || ! command -v sudo >/dev/null || ! command -v git >/dev/null; then\n'
+        + '  test -r /etc/os-release && . /etc/os-release\n'
+        + '  case "${ID:-}" in ubuntu|debian) ;; *) echo "Install python3, sudo and git on the VPS and retry." >&2; exit 1;; esac\n'
+        + '  apt-get update </dev/null >&2\n  DEBIAN_FRONTEND=noninteractive apt-get install -y python3 sudo git </dev/null >&2\nfi\n'
+        + 'exec /usr/bin/python3 -I -c "$1"';
+      const command = (ssh.user === 'root' ? '' : 'sudo -n -- ') + 'bash -c '
+        + [prerequisites, 'launchpad-team-install', script].map(quote).join(' ');
+      const result = spawnSync('ssh', ['-S', socket, '-T', '-o', 'BatchMode=yes', ...target, command], {
+        input: JSON.stringify(payload), encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
+      });
+      if (result.error || result.status !== 0) {
+        throw new Error(result.stderr?.trim() || result.error?.message || 'Could not install the VPS team helper.');
+      }
+    };
+    return await action(run, socket, installTeam);
   } finally {
     if (opened) spawnSync('ssh', ['-S', socket, '-O', 'exit', ...target], { stdio: 'ignore', timeout: 5000 });
     rmSync(dir, { recursive: true, force: true });

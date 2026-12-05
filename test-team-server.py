@@ -1,0 +1,141 @@
+"""Regression checks for named-user authorization and the legacy CI handoff."""
+import contextlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("team_server", Path(__file__).with_name("team-server.py"))
+server = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(server)
+
+
+class TeamAccessTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.app = "griotiq-backend"
+        self.dev = self.app + "-development"
+        self.prod = self.app + "-production"
+        fixtures = patch.multiple(server, STATE=root, BASE=root / "lib", TEAM=root / "team",
+                                  PROJECTS=root / "projects", lock=lambda name: contextlib.nullcontext())
+        fixtures.start()
+        self.addCleanup(fixtures.stop)
+        self.identity = patch.object(server, "identity", return_value=None).start()
+        self.addCleanup(patch.stopall)
+        server.BASE.mkdir()
+        server.TEAM.mkdir()
+        server.PROJECTS.mkdir()
+        self.fingerprint = "a" * 64
+        self.key = "b" * 64
+        server.save(server.TEAM / "members.json", {
+            "rich": {"owner": True, "keys": {self.fingerprint: "owner public key"}, "grants": {}},
+            "chris": {"owner": False, "keys": {self.key: "member public key"}, "grants": {}}
+        })
+        self.plan = {
+            "app": self.app, "repository": "Chris/griotiq", "appPort": 3000,
+            "environments": [
+                {"name": "production", "branch": "main", "domain": "api.example.com", "hostPort": 13000},
+                {"name": "development", "branch": "dev", "domain": "dev-api.example.com", "hostPort": 13001}
+            ]
+        }
+        self.owner("publish", plan=self.plan, revision="none")
+
+    def owner(self, operation, **fields):
+        return server.serve({"operation": operation, **fields}, "rich", self.fingerprint)
+
+    def member(self, operation, **fields):
+        return server.serve({"operation": operation, **fields}, "chris", self.key)
+
+    def grant(self, role, extras=None, branches=None):
+        self.owner("grant", user="chris", target=self.dev, role=role,
+                   extras=extras or [], branches=branches or [])
+
+    def test_environment_visibility_and_deployment_permissions(self):
+        self.assertEqual(self.member("list"), [])
+        self.grant("viewer")
+        visible = self.member("list")[0]
+        self.assertEqual(list(visible["permissions"]), ["development"])
+        self.assertEqual([env["name"] for env in visible["plan"]["environments"]], ["development"])
+        with self.assertRaisesRegex(server.Denied, "Deploy access"):
+            self.member("deploy", target=self.dev, revision=visible["revision"])
+        with self.assertRaisesRegex(server.Denied, "No access"):
+            self.member("deploy", target=self.prod, revision=visible["revision"])
+        self.grant("deployer")
+        with patch.object(server, "run_target", return_value=0) as deployment:
+            self.assertEqual(self.member("deploy", target=self.dev, revision=visible["revision"]), 0)
+            self.assertEqual(deployment.call_args.args[4:6], ("chris", self.dev))
+        with self.assertRaisesRegex(server.Denied, "Logs access"):
+            self.member("logs-list", target=self.dev)
+        with self.assertRaisesRegex(server.Denied, "Secrets access"):
+            self.member("build-env-view", target=self.dev)
+        with self.assertRaisesRegex(server.Denied, "Server Owner"):
+            self.member("grant", target=self.prod, user="chris", role="deployer")
+
+    def test_scoped_revision_checked_edits(self):
+        self.grant("maintainer", branches=["release"])
+        visible = self.member("list")[0]
+        development = visible["plan"]["environments"][0]
+        with self.assertRaisesRegex(server.Denied, "has not allowed"):
+            self.member("save", target=self.dev, revision=visible["revision"],
+                        environment={**development, "branch": "private"})
+        with self.assertRaisesRegex(server.Denied, "Actions access"):
+            self.member("save", target=self.dev, revision=visible["revision"],
+                        environment={**development, "actions": True})
+        self.member("save", target=self.dev, revision=visible["revision"],
+                    environment={**development, "branch": "release", "healthPath": "/api/health",
+                                 "hostPort": 13002})
+        with self.assertRaisesRegex(server.Denied, "Settings changed"):
+            self.member("save", target=self.dev, revision=visible["revision"], environment=development)
+        whole = self.owner("list")[0]["plan"]
+        self.assertEqual(whole["environments"][0]["branch"], "main")
+        self.assertEqual(whole["environments"][1]["branch"], "release")
+        audit = self.owner("audit")[-1]
+        self.assertEqual(audit["actor"], "chris")
+        self.assertEqual(set(audit["fields"]), {"branch", "healthPath", "hostPort"})
+
+    def test_revocation_and_preserving_last_owner(self):
+        self.grant("deployer")
+        revision = self.member("list")[0]["revision"]
+        self.owner("ungrant", user="chris", target=self.dev)
+        with self.assertRaisesRegex(server.Denied, "No access"):
+            self.member("deploy", target=self.dev, revision=revision)
+        self.owner("revoke-key", user="chris", fingerprint=self.key)
+        with self.assertRaisesRegex(server.Denied, "no longer approved"):
+            self.member("whoami")
+        with self.assertRaisesRegex(server.Denied, "at least one active Server Owner"):
+            self.owner("remove", user="rich")
+
+    def test_ci_handoff_keeps_ci_key_and_refuses_other_targets(self):
+        ci = server.BASE / ("ci-" + self.dev)
+        ci.write_text("legacy wrapper")
+        current = self.owner("list")[0]
+        self.owner("publish", plan=current["plan"], revision=current["revision"])
+        self.assertIn("team ci " + self.dev, ci.read_text())
+        with patch.object(server, "run_target", return_value=0) as deployment:
+            server.serve({"operation": "deploy", "target": self.prod}, "github-actions",
+                         ci_target=self.dev, release=("a" * 40, ""))
+            self.assertEqual(deployment.call_args.args[4:6], ("github-actions", self.dev))
+        authorized = server.STATE / "deploy-user/.ssh/authorized_keys"
+        authorized.parent.mkdir(parents=True)
+        legacy = 'restrict,command="/usr/local/lib/vps-launchpad/dispatch" ssh-ed25519 legacy\n'
+        automation = 'restrict,command="/usr/local/lib/vps-launchpad/dispatch ' + self.dev + '" ssh-ed25519 ci\n'
+        authorized.write_text(legacy + automation)
+        self.owner("retire-legacy")
+        self.assertEqual(authorized.read_text(), automation)
+
+    def test_real_ed25519_key_matches_openssh(self):
+        key = Path(self.temporary.name) / "key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
+        self.assertEqual(len(server.key_id(public)), 64)
+        with self.assertRaises(server.Denied):
+            server.key_id(public + '\n')
+
+
+if __name__ == "__main__":
+    unittest.main()

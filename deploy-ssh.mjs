@@ -31,6 +31,14 @@ function keyFor(host, port) {
   return key;
 }
 
+export function legacyPublicKey(host, port) {
+  const key = keyPath(host, port);
+  if (!existsSync(key)) return null;
+  const result = spawnSync('ssh-keygen', ['-y', '-f', key], { encoding: 'utf8' });
+  if (result.error || result.status !== 0) throw new Error('Could not read the legacy SSH public key.');
+  return result.stdout.trim().split(/\s+/).slice(0, 2).join(' ');
+}
+
 export function savedSshArgs(plan, env) {
   const { port } = plan.ssh;
   const identity = keyPath(plan.vps, port);

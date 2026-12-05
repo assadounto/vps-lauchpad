@@ -2,15 +2,17 @@
 set -Eeuo pipefail
 
 project=$1
-key=$2
-helper=$3
+key=${2:-}
+helper=${3:-}
 ci_key=${4:-}
 user=launchpad-deploy
 base=/usr/local/lib/vps-launchpad
 home=/var/lib/vps-launchpad/deploy-user
 
-[[ $project =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
-[[ $key =~ ^ssh-ed25519[[:space:]][a-zA-Z0-9+/=]+$ ]] || exit 1
+if [[ $project != init-team ]]; then
+  [[ $project =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
+  [[ $key =~ ^ssh-ed25519[[:space:]][a-zA-Z0-9+/=]+$ ]] || exit 1
+fi
 if [[ -n $ci_key && ! $ci_key =~ ^ssh-ed25519[[:space:]][a-zA-Z0-9+/=]+$ ]]; then exit 1; fi
 for tool in sudo visudo useradd getent flock; do
   command -v "$tool" >/dev/null || { echo "Server enrollment requires $tool." >&2; exit 1; }
@@ -42,17 +44,12 @@ if [[ $# == 1 ]]; then
   exec sudo -n -- "/usr/local/lib/vps-launchpad/ci-$target"
 fi
 [[ $target =~ ^[a-z0-9][a-z0-9-]{0,39}-(production|development)$ ]] || exit 1
+[[ ! -f /usr/local/lib/vps-launchpad/legacy-personal-retired ]] || exit 1
 exec sudo -n -- "/usr/local/lib/vps-launchpad/deploy-$target"
 DISPATCH
 
 path="$base/deploy-$project"
 rule="/etc/sudoers.d/vps-launchpad-$project"
-printf '%s ALL=(root) NOPASSWD: %s ""\n' "$user" "$path" > "$work/sudoers"
-chmod 0440 "$work/sudoers"
-visudo -cf "$work/sudoers"
-printf '%s\n' "$helper" > "$work/helper"
-bash -n "$work/helper"
-
 # These files are writable only by root. Publish each file by rename.
 publish() {
   local source=$1 destination=$2 mode=$3 staging
@@ -61,6 +58,16 @@ publish() {
   mv -fT -- "$staging" "$destination"
 }
 publish "$work/dispatch" "$base/dispatch" 0755
+if [[ $project == init-team ]]; then exit 0; fi
+if [[ -f $base/legacy-personal-retired || -f $base/team-targets/$project ]]; then
+  echo "Use your named Launchpad SSH account for this operation." >&2
+  exit 1
+fi
+printf '%s ALL=(root) NOPASSWD: %s ""\n' "$user" "$path" > "$work/sudoers"
+chmod 0440 "$work/sudoers"
+visudo -cf "$work/sudoers"
+printf '%s\n' "$helper" > "$work/helper"
+bash -n "$work/helper"
 publish "$work/helper" "$path" 0755
 ci_path="$base/ci-$project"
 if [[ -n $ci_key || -f $ci_path ]]; then

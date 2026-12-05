@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.11.2**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.12.0**.
 
 ## Table of contents
 
@@ -20,6 +20,8 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 12. [Files and credentials](#files-and-credentials)
 13. [Troubleshooting](#troubleshooting)
 14. [Current scope and verification](#current-scope-and-verification)
+15. [Share project settings through the VPS](#share-project-settings-through-the-vps)
+16. [Team access and migration](#team-access-and-migration)
 
 ## Requirements
 
@@ -58,6 +60,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad access`              | Set up a named owner, onboard teammates, edit access, and view the VPS audit log.                |
 | `vps-launchpad env`                 | Manage runtime and Docker build variables for one environment.                                  |
 | `vps-launchpad deploy`              | Deploy or update the selected environment from its saved branch.                                |
 | `vps-launchpad doctor` | Check DNS, SSH, VPS port, Docker, proxy and environment files before deployment. |
@@ -75,7 +78,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 2. Select a GitHub repository. Search with `/text`, clear the filter with `!`, or enter `owner/repo` manually. Press Enter to accept the value in brackets.
 3. Enter the VPS IP or hostname, a short app name, and the container port. The app name is used in deployment paths and Docker Compose project names.
 4. Map a branch to production. Optionally map a different branch to development. Set a different public domain and VPS port for each environment.
-5. Choose services and whether to request GitHub Actions. Enter your existing VPS administrator username and SSH port. Launchpad prints the DNS records and offers a lookup.
+5. Choose services and whether to request GitHub Actions. Select a saved owner connection, or create your personal Server Owner account using the existing administrator login. You can also keep legacy setup for an existing server. Launchpad prints the DNS records and offers a lookup.
 6. Run `vps-launchpad env` if your app needs variables, then `vps-launchpad deploy`.
 
 Example mappings for two environments on the same VPS:
@@ -121,7 +124,7 @@ vps-launchpad deploy
 
 Select a saved project and environment. Launchpad checks the selected hostname against the saved VPS and DNS record settings before deployment. Missing DNS or resolver errors stop deployment until the check passes. With a proxy or flattened CNAME, you can proceed after explicitly confirming the origin yourself. Before the build, Launchpad checks whether the saved VPS loopback port is free or already assigned to this app. If another service owns it, you can choose and save a replacement in the deploy wizard or cancel. The selected branch determines the source. Launchpad resolves it to a commit, downloads that commit using your GitHub session, and sends its source archive to the VPS. **Push local changes first** if you want them included in a manual deploy.
 
-On first use, Launchpad enrolls the `launchpad-deploy` account and verifies key-based SSH. Deployment builds the image, starts selected services, applies Prisma migrations if enabled, starts the app, checks `/health`, applies the proxy route, and checks public HTTPS. A new environment or an update to the server helper can require your administrator login again.
+With team access, Launchpad SSHs as your named user and the VPS verifies deployment permission before fetching the branch and building. A legacy project enrolls `launchpad-deploy` on first use and may need the original admin login when changing its helper. Both paths start the selected services, run configured migrations, check the app health endpoint, apply the proxy route, and check public HTTPS.
 
 To release a later commit, run `deploy` again. If app health or proxy configuration fails, Launchpad attempts to restore the previous Compose release and route. The next deployment checks for interrupted work and attempts recovery. Public HTTPS failure after the VPS has accepted the release can leave it running with HTTPS marked unverified. Database migrations are outside application rollback.
 
@@ -225,7 +228,9 @@ For an existing Launchpad-generated workflow, open **Setup → Push-to-deploy** 
 | Path                                                         | What it contains                                                           |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------- |
 | `~/.vps-launchpad/projects/`                                 | Saved plans, setup answers and locally recorded deployment status.         |
-| `~/.vps-launchpad/keys/`                                     | Local SSH private keys, one per VPS host and port.                         |
+| `~/.vps-launchpad/keys/`                                     | Local SSH keys. Each named account has a separate key per VPS host and port. |
+| `~/.vps-launchpad/servers/`                                  | Saved named SSH connections and server host keys verified during joining. |
+| `/var/lib/vps-launchpad/team/`                              | Server-owned member grants and deployment and access audit records.      |
 | `/opt/apps/<app>/<environment>/compose.yml`                  | Active Compose configuration for that environment.                         |
 | `/opt/apps/<app>/<environment>/app.env` and `build.env`      | Runtime and build settings, stored on the VPS with restricted permissions. |
 | `/opt/apps/<app>/<environment>/postgres.env` and `redis.env` | Credentials for enabled managed services, if created.                      |
@@ -259,6 +264,8 @@ Launchpad currently assumes an existing VPS and a managed deployment per app and
 
 ## Share project settings through the VPS
 
+The administrator-based flow below applies to legacy projects. Named users use [Team access and migration](#team-access-and-migration).
+
 On the original machine, run `setup`, open the saved project, and choose **Publish shared settings to VPS**. Launchpad compares the plan with existing VPS hostname and ports before saving. After completing a new project, setup also offers to publish it. Publication uses SSH as root or as an administrator with noninteractive sudo. It does not build or restart the app.
 
 On the second machine, run `setup` → **Connect to an existing Launchpad server**, connect using the VPS administrator, and select the published project. Launchpad saves the plan locally and enrolls that machine's own deploy key. Subsequent deploys refresh shared settings over that key and still use the operator's own GitHub login to fetch code. Importing a shared plan does not install or reconfigure GitHub Actions.
@@ -266,3 +273,44 @@ On the second machine, run `setup` → **Connect to an existing Launchpad server
 To share an edit, choose **Save shared changes to VPS**. Launchpad checks that the VPS copy hasn't changed since you last synced. If it has, reconnect through setup and review the current plan before publishing. Deployment is a separate operation. A published plan lives under `/var/lib/vps-launchpad/projects/`. Runtime and build secrets, credentials, private keys, and local release records are excluded.
 
 The interactive terminal highlights headings, default choices, passed checks and failures. During deploy it marks DNS, VPS access, release startup and public HTTPS as separate steps. Set `NO_COLOR=1` for plain output. Build and container logs keep their original output wherever possible.
+
+
+## Team access and migration
+
+### Set up a server owner
+
+Run `vps-launchpad access` and select **Set up or upgrade a team server**. Enter your VPS address, SSH port, your personal account name such as `rich`, and the existing administrator login. If you create your first project through `setup`, you can create the owner during the same setup.
+
+Launchpad connects as root or an existing administrator with noninteractive sudo, installs the server helper, creates your named SSH account and verifies login using your device key. Team setup can install Python 3, sudo and Git on Debian or Ubuntu when they are missing. Named accounts use key-based access through Launchpad. Keep your original admin access for recovery and server-helper upgrades.
+
+### Invite a teammate
+
+1. Chris runs `vps-launchpad setup` → **Set up or join a team server** → **Request to join a team**. He enters the same VPS address and port you use and his chosen username. He sends you the request and confirms his SSH key fingerprint with you.
+2. On your machine, open `vps-launchpad access` → **Open a saved team server** → **Approve a join request**. Paste the code, compare the fingerprint with Chris, and grant a role for a specific project environment. Send him the approval code and confirm your VPS fingerprint directly.
+3. Chris selects **Finish joining with an approval code**. Launchpad verifies the host key, connects as `chris`, and offers the projects and environments you granted. Chris uses his own `gh` login for private GitHub repos.
+
+| Role | Scope |
+| --- | --- |
+| Viewer | View settings and deployment status for one assigned environment. |
+| Deployer | Viewer permissions and deploy the saved GitHub branch. |
+| Maintainer | Deployer permissions and edit the domain, ports, managed services and health path. Branch changes are limited to the branches granted by the owner. |
+| Server Owner | Manage all projects, roles, device keys and legacy access from the VPS. |
+
+Logs, env file access and GitHub Actions can each be granted separately. Grant deploy access to people you trust to run the configured branch. Code deployed in an environment can access the variables provided to that application. GitHub repo access, branch protection, workflow permissions and GitHub Actions credentials are managed separately.
+
+Named deployments use the user's current GitHub CLI token over SSH to fetch the configured branch on the VPS. Launchpad uses the token for the GitHub request and does not save it in the project or audit log. The VPS needs HTTPS access to GitHub's API and archive download service. Existing GitHub Actions workflows continue to use their own environment-scoped keys.
+
+### Edit and revoke access
+
+Open a named project in `setup` to change the settings your role allows. The VPS validates the new settings and rejects edits based on an older revision. Deploy to apply the saved settings to the app. An existing GitHub workflow must be reviewed separately before remapping its branch, hostname, or health check. Workflows generated by Launchpad currently use `/health`.
+
+In `access`, use **Revoke environment access**, **Revoke a device key**, or **Remove member**. Removing access blocks subsequent requests and ends affected live log sessions. A deployment already in progress is allowed to finish so the app can complete its rollout or rollback. **View access audit** shows the last 100 entries, including deployment actor, target, commit and result, and settings changes by field name.
+
+### Migrate an existing server
+
+1. Update the CLI and use **Set up or upgrade a team server** to verify your named owner connection. Existing app containers, storage and env files stay in place.
+2. Choose **Migrate a saved project**. If the project is already published, the VPS plan takes precedence. Otherwise the CLI publishes its saved settings. Review them before deploying. The migration keeps existing GitHub Actions credentials and switches an installed CI helper for that target to use the shared settings.
+3. Run a named deployment and confirm that both manual access and GitHub Actions work for that environment.
+4. **Retire this laptop’s legacy key** removes only the legacy public key generated on your machine. Once every registered target has migrated, **Retire legacy personal deploy keys** removes the remaining shared personal keys on the VPS. GitHub Actions keys are kept.
+
+Run the server authorization regression checks with `python3 test-team-server.py`.

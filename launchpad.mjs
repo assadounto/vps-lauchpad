@@ -13,6 +13,9 @@ import { parseEnv } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
+import { canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
+  refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
+import { validMember } from './team-ssh.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -61,7 +64,7 @@ function githubList(endpoint, filter) {
 
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness' })[mode]);
+  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', access: 'Team access' })[mode]);
   console.log('  Press Enter to accept the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -192,9 +195,9 @@ async function wizard(mode, showFiles) {
     async function adminSession(vps, ssh, action) {
       prompt.close();
       try {
-        return await withServerAdmin(vps, ssh, async (run, socket) => {
+        return await withServerAdmin(vps, ssh, async (run, socket, install) => {
           prompt = openPrompt();
-          return action(run, socket);
+          return action(run, socket, install);
         });
       } finally {
         prompt.close();
@@ -211,14 +214,19 @@ async function wizard(mode, showFiles) {
       }
     }
 
+    const openTeamMenu = setup => teamMenu({ ask, pick, yes, adminSession, projects, setup });
+    if (mode === 'access') return await openTeamMenu(false);
+
     let project = { answers: {}, releases: {} };
     if (mode === 'setup' || (mode !== 'preview' && projects.length)) {
       section('Saved projects');
       const remove = 'Delete a saved project';
-      const connect = 'Connect to an existing Launchpad server';
+      const connect = 'Connect to an existing Launchpad server as administrator';
+      const team = 'Set up or join a team server';
       const choices = mode === 'setup'
-        ? [...plans, 'Set up a new project', connect, ...(plans.length ? [remove] : [])] : plans;
+        ? [...plans, 'Set up a new project', team, connect, ...(plans.length ? [remove] : [])] : plans;
       const selected = await pick(mode === 'setup' ? 'Open a saved project or start a new one' : 'Select project', choices, plans[0]);
+      if (selected === team) return await openTeamMenu(true);
       if (selected === connect) {
         const vps = normalizeHostname(await ask('VPS address', '', value => isIP(value) || isHostname(value)));
         const user = await ask('VPS administrator', 'root', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
@@ -263,7 +271,10 @@ async function wizard(mode, showFiles) {
         project = projects[plans.indexOf(selected)];
         const repo = project.answers.repository ?? project.plan?.repository ?? project.defaults?.repository;
         if (repo) console.log('  Opened saved project: ' + repo);
-        if (!project.ready && hasCompletedPlan(project)) {
+        if (project.pendingTeamPublish) {
+          publishNewTeamProject(project);
+          status('ok', 'Shared project setup resumed and saved on the VPS.');
+        } else if (!project.ready && hasCompletedPlan(project)) {
           // Older releases marked a project incomplete when starting a full edit.
           // Keep that unfinished draft, and open the most recent completed plan.
           project.previousSetupDraft = { answers: project.answers, defaults: project.defaults };
@@ -291,6 +302,11 @@ async function wizard(mode, showFiles) {
         console.log('  Starting a new project.');
       }
     }
+    if (project.ready && project.plan?.ssh?.team) {
+      refreshTeamProject(project);
+      status('ok', 'Settings synced as ' + project.plan.ssh.user + '.');
+    }
+
     if (['info', 'env', 'logs', 'doctor'].includes(mode)) {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
       const plan = project.plan;
@@ -298,6 +314,8 @@ async function wizard(mode, showFiles) {
       const labels = plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain);
       const choice = await pick('Select environment', labels, labels[1]);
       const env = plan.environments[labels.indexOf(choice)];
+      if (mode === 'logs' && !canTeam(plan, env, 'logs')) throw new Error('This environment requires logs access.');
+      if (mode === 'env' && !canTeam(plan, env, 'secrets')) throw new Error('This environment requires secrets access.');
       const appEnvPath = '/opt/apps/' + plan.app + '/' + env.name + '/app.env';
 
       if (mode === 'doctor') {
@@ -354,7 +372,7 @@ async function wizard(mode, showFiles) {
         console.log('Repository        ' + plan.repository);
         console.log('Branch            ' + env.branch);
         console.log('VPS               ' + plan.vps);
-        console.log('Public health URL https://' + env.domain + '/health');
+        console.log('Public health URL https://' + env.domain + (env.healthPath ?? '/health'));
         console.log('Planned app port  ' + (env.appPort ?? plan.appPort));
         console.log('Planned VPS port  ' + env.hostPort);
         console.log('Compose project   ' + plan.app + '-' + env.name);
@@ -564,8 +582,8 @@ async function wizard(mode, showFiles) {
     }
 
     async function configureActions(env, refresh = false) {
-      if (!env.actions || project.shared?.imported) return;
       const plan = project.plan;
+      if (!env.actions || project.shared?.imported || !canTeam(plan, env, 'actions')) return;
       const signature = actionsSignature(plan, env);
       const existing = project.actions?.[env.name];
       if (!refresh && existing?.signature === signature) return;
@@ -589,6 +607,80 @@ async function wizard(mode, showFiles) {
         prompt = openPrompt();
       }
     }
+
+    async function editNamedProject() {
+      for (;;) {
+        const plan = project.plan;
+        section('Shared VPS settings', 'Connected as ' + plan.ssh.user);
+        const labels = plan.environments.map(env => env.name + ' · ' + env.domain);
+        const selected = await pick('Environment', [...labels, 'Delete saved project', 'Done'], 'Done');
+        if (selected === 'Done') return;
+        if (selected === 'Delete saved project') return await removeSavedProject(project);
+        const env = plan.environments[labels.indexOf(selected)];
+        const canEdit = canTeam(plan, env, 'edit');
+        const canActions = canTeam(plan, env, 'actions');
+        const menu = ['Verify DNS', ...(canEdit ? ['Branch', 'Domain', 'Ports', 'Services', 'Health check path'] : []),
+          ...(canActions ? ['GitHub Actions'] : []), 'Back'];
+        const action = await pick('Change', menu, 'Back');
+        if (action === 'Back') continue;
+        if (action === 'Verify DNS') {
+          await reviewDns(plan, [env]);
+          continue;
+        }
+        const next = { ...env };
+        if (action === 'Branch') {
+          connectGitHub();
+          const available = githubList('repos/' + plan.repository + '/branches?per_page=100', '.[].name');
+          const grant = plan.teamPermissions[env.name];
+          const choices = [...new Set([env.branch, ...available.filter(branch =>
+            !plan.environments.some(other => other !== env && other.branch === branch)
+            && (grant.role === 'owner' || grant.branches.includes(branch)))])];
+          next.branch = await pick('Deploy branch', choices, env.branch);
+        } else if (action === 'Domain') {
+          next.domain = await askDomain(plan, env);
+          if (next.domain !== env.domain && next.dnsAlias) {
+            if (!(await yes('Keep the CNAME pointing to ' + next.dnsAlias, 'y'))) delete next.dnsAlias;
+          }
+        } else if (action === 'Ports') {
+          const validPort = (value, min) => /^\d{1,5}$/.test(value) && Number(value) >= min && Number(value) <= 65535;
+          next.appPort = Number(await ask('Container port', String(env.appPort ?? plan.appPort), value => validPort(value, 1)));
+          next.hostPort = Number(await ask('VPS loopback port', String(env.hostPort), value =>
+            validPort(value, 1024) && plan.environments.every(other => other === env || other.hostPort !== Number(value))));
+        } else if (action === 'Services') {
+          next.postgres = await yes('Provision PostgreSQL', env.postgres ? 'y' : 'n');
+          next.redis = await yes('Provision Redis', env.redis ? 'y' : 'n');
+          next.prisma = next.postgres && await yes('Run Prisma migrations', env.prisma ? 'y' : 'n');
+        } else if (action === 'Health check path') {
+          const path = await ask('Health check path', env.healthPath ?? '/health',
+            value => /^\/(?!\/|.*\.\.)[A-Za-z0-9_./~-]{0,200}$/.test(value));
+          if (path === '/health') delete next.healthPath;
+          else next.healthPath = path;
+        } else if (action === 'GitHub Actions') {
+          const options = ['Install or refresh workflow', 'Back'];
+          if (canEdit) options.unshift('Change push-to-deploy preference');
+          const choice = await pick('GitHub Actions', options, 'Back');
+          if (choice === 'Back') continue;
+          if (choice === 'Install or refresh workflow') {
+            if (!env.actions) {
+              console.log('Enable push-to-deploy in this environment’s settings first.');
+              continue;
+            }
+            connectGitHub();
+            await configureActions(env, true);
+            continue;
+          }
+          next.actions = await yes('Request push-to-deploy', env.actions ? 'y' : 'n',
+            'To disable a workflow that is already installed, use GitHub Actions settings.');
+        }
+        if (JSON.stringify(next) === JSON.stringify(env)) continue;
+        if (!(await yes('Save changes to ' + env.name + ' on the VPS', 'y'))) continue;
+        saveTeamEnvironment(project, next);
+        status('ok', 'Settings saved on the VPS.');
+        if (next.domain !== env.domain) await reviewDns(project.plan, [next]);
+      }
+    }
+
+    if (mode === 'setup' && project.ready && project.plan.ssh.team) return await editNamedProject();
 
     if (mode === 'setup' && project.ready) {
       const plan = project.plan;
@@ -844,7 +936,21 @@ async function wizard(mode, showFiles) {
       }
 
       const plan = { repository, vps, app, appPort, environments };
-      if (mode !== 'preview') {
+      if (mode === 'setup') {
+        const team = await chooseTeamServer(vps, pick);
+        if (team) {
+          plan.ssh = team.ssh;
+        } else if (await yes('Set up a personal Server Owner SSH account', 'y',
+          'Launchpad can create your account and key using your current administrator login once.')) {
+          section('Server Owner SSH');
+          const user = await ask('Your personal Launchpad username', 'rich', validMember);
+          const admin = await ask('Current VPS administrator', 'root', name => /^[a-z_][a-z0-9_-]{0,31}$/i.test(name));
+          const sshPort = await port('ssh.port', 'SSH port', 22, validPort);
+          plan.ssh = { user, port: sshPort, team: true };
+          await initializeTeamOwner(vps, plan.ssh, admin, adminSession);
+        }
+      }
+      if (mode !== 'preview' && !plan.ssh) {
         section('SSH connection', 'Use your existing administrator login for one-time deploy key enrollment.');
         const validUser = value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value);
         const user = await answer('ssh.user', previous => ask('SSH username', previous, validUser, {
@@ -866,10 +972,17 @@ async function wizard(mode, showFiles) {
       project.plan = plan;
       project.ready = true;
       delete project.defaults;
-      save();
+      if (plan.ssh?.team) {
+        project.ready = false;
+        project.pendingTeamPublish = true;
+        save();
+        publishNewTeamProject(project);
+      } else {
+        save();
+      }
     }
 
-    if (mode === 'deploy' && project.shared) {
+    if (mode === 'deploy' && project.shared && !project.plan.ssh.team) {
       const current = project.plan;
       if (planRevision(current) !== project.shared.baseline) {
         throw new Error('This project has local edits. Use setup → Save shared changes to VPS before deploying.');
@@ -894,7 +1007,7 @@ async function wizard(mode, showFiles) {
           console.log('GitHub Actions for ' + env.name + ' will be set up after its first successful deployment.');
         }
       }
-      if (await yes('Publish this project to the VPS so another machine can discover it', 'n')) {
+      if (!plan.ssh.team && await yes('Publish this project to the VPS so another machine can discover it', 'n')) {
         await publishProject();
       }
       status('ok', "Project saved. Run vps-launchpad deploy when you are ready.");
@@ -910,6 +1023,7 @@ async function wizard(mode, showFiles) {
     section('Deploy target', 'Only the environment you select will be deployed.');
     const selected = await pick('Environment', labels, labels[1]);
     const env = plan.environments[labels.indexOf(selected)];
+    if (!canTeam(plan, env, 'deploy')) throw new Error('Deploy access is required for this environment.');
     deploymentCheck(1, 'Check the public hostname');
     let hostname = env.domain;
     for (;;) {
@@ -942,6 +1056,12 @@ async function wizard(mode, showFiles) {
       }
     }
     if (hostname !== env.domain) {
+      if (plan.ssh.team) {
+        if (!canTeam(plan, env, 'edit')) throw new Error('Ask a Maintainer to correct the hostname in setup.');
+        saveTeamEnvironment(project, { ...env, domain: hostname });
+        status('ok', 'Hostname saved. Run deploy to use the verified shared settings.');
+        return;
+      }
       if (project.shared) throw new Error('Edit the hostname in setup and publish it to the VPS before deploying.');
       if (!(await yes('Save ' + hostname + ' as the deployment hostname', 'y'))) return;
       saveDomain(plan, env, hostname);
@@ -953,7 +1073,7 @@ async function wizard(mode, showFiles) {
     }
     if (env.prisma) console.log('  Runs Prisma migrations before updating the app. App rollback does not undo database migrations.');
     if (!(await yes('Deploy this environment now', 'n',
-      'Launchpad registers a deploy key if needed, then checks Docker and Caddy and installs missing packages on supported servers.'))) {
+      'Launchpad checks Docker and HTTPS routing, then installs missing packages on supported servers.'))) {
       status('info', "Deployment canceled. Project is saved.");
       return;
     }
@@ -965,7 +1085,8 @@ async function wizard(mode, showFiles) {
     try {
       try {
         portStatus = manage(plan, env, 'port-check', env.hostPort + '\n');
-      } catch {
+      } catch (error) {
+        if (plan.ssh.team) throw error;
         preflightArgs = enrollManagement(plan, env);
         portStatus = manage(plan, env, 'port-check', env.hostPort + '\n', preflightArgs);
       }
@@ -991,7 +1112,13 @@ async function wizard(mode, showFiles) {
       portStatus = manage(plan, env, 'port-check', candidate + '\n', preflightArgs);
     }
     if (candidate !== env.hostPort) {
-      if (project.shared) throw new Error('Edit the VPS port in setup and publish it to the VPS before deploying.');
+      if (plan.ssh.team) {
+        if (!canTeam(plan, env, 'edit')) throw new Error('Ask a Maintainer to update the VPS port in setup.');
+        saveTeamEnvironment(project, { ...env, hostPort: candidate });
+        const updated = project.plan.environments.find(item => item.name === env.name);
+        env.hostPort = updated.hostPort;
+        plan.teamRevision = project.plan.teamRevision;
+      } else if (project.shared) throw new Error('Edit the VPS port in setup and publish it to the VPS before deploying.');
       const installed = project.actions?.[env.name];
       const sameWorkflow = installed?.signature === actionsSignature(plan, env);
       env.hostPort = candidate;
@@ -1046,7 +1173,7 @@ async function wizard(mode, showFiles) {
       release.status = 'VPS healthy, HTTPS unverified';
       save();
       deploymentCheck(4, 'Verify public HTTPS');
-      if (await checkHttps(env.domain)) {
+      if (await checkHttps(env.domain, env.healthPath)) {
         release.status = 'live';
         save();
         status('ok', env.name + ' is live at https://' + env.domain + ' · ' + release.commit.slice(0, 12));
@@ -1171,21 +1298,21 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
-      '       vps-launchpad info | env | logs | doctor\n' +
+      '       vps-launchpad info | env | logs | doctor | access\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, or doctor.');
+    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'access'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, or access.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');
