@@ -23,12 +23,12 @@ fcntl.flock(lock, fcntl.LOCK_EX)
 base.mkdir(mode=0o755, parents=True, exist_ok=True)
 # Publish a complete set at once so running requests continue using their original files.
 directory = Path(tempfile.mkdtemp(prefix="team-release-", dir=base))
-for name in ("team-server.py", "deploy-remote.sh", "manage-remote.sh", "enroll-remote.sh", "lifecycle-remote.sh"):
+for name in ("team-server.py", "team-monitor.py", "deploy-remote.sh", "manage-remote.sh", "enroll-remote.sh", "lifecycle-remote.sh"):
     path = directory / name
     path.write_text(payload["files"][name])
     if name.endswith(".sh"):
         subprocess.run(["bash", "-n", str(path)], check=True)
-subprocess.run([sys.executable, "-I", "-m", "py_compile", str(directory / "team-server.py")], check=True)
+subprocess.run([sys.executable, "-I", "-m", "py_compile", str(directory / "team-server.py"), str(directory / "team-monitor.py")], check=True)
 subprocess.run(["bash", str(directory / "enroll-remote.sh"), "init-team"], check=True)
 launcher = directory / "launcher"
 launcher.write_text("#!/bin/sh\nexec /usr/bin/python3 -I /usr/local/lib/vps-launchpad/team-current/team-server.py \"$@\"\n")

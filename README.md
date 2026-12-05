@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.14.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.15.0**.
 
 ## Table of contents
 
@@ -24,6 +24,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 16. [Team access and migration](#team-access-and-migration)
 17. [Archive, restore, or delete a VPS project](#archive-restore-or-delete-a-vps-project)
 18. [Scale replicas on one VPS](#scale-replicas-on-one-vps)
+19. [Monitor VPS resources](#monitor-vps-resources)
 
 ## Requirements
 
@@ -62,6 +63,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad monitor`             | Inspect a saved VPS or watch its resources refresh live.                                         |
 | `vps-launchpad scale`               | Inspect app replicas and change their count on the current VPS.                                  |
 | `vps-launchpad access`              | Set up a named owner, onboard teammates, edit access, and view the VPS audit log.                |
 | `vps-launchpad env`                 | Manage runtime and Docker build variables for one environment.                                  |
@@ -345,3 +347,12 @@ The public URL stays the same. Replicas use the same environment variables, Post
 The Compose configuration holds the replica count and loopback ports. Later CLI and GitHub Actions deployments preserve those replicas. When the existing route and port mappings are compatible, Launchpad removes one replica from the route, updates it, checks its health, then puts it back before proceeding. A failed rollout stops and attempts to restore the previous Compose and proxy configuration. Treat Prisma migrations as a shared schema change and keep them compatible with both app versions during a rolling deployment. Changes to the proxy, hostname, or port mapping can require a full restart.
 
 This command is for a single VPS. It uses the server's available CPU and memory and keeps the existing data services in place.
+
+
+## Monitor VPS resources
+
+Update the CLI and run `access` → **Set up or upgrade a team server** once on each VPS you want to monitor. Choose the same named owner account already saved for that VPS. Then run `vps-launchpad monitor`, select a saved VPS, and choose **Live monitor** or **Single snapshot**.
+
+The monitor shows host CPU utilization, load averages, RAM and swap, available space on the system and Docker filesystems, and per-container Docker CPU and memory for Launchpad projects. It reports the on-disk space used by managed local PostgreSQL and Redis volumes. PostgreSQL volume usage includes WAL and other files in its data directory. Redis volume usage measures persisted files. External database storage and Redis in-memory key size are outside this readout. The storage section reports a measurement as unavailable if it cannot complete within the scan limit.
+
+Live view fetches a new resource snapshot after a five-second pause. Volume sizes are sampled once a minute to limit disk scanning. Press Ctrl+C to exit. Only Server Owners can see the VPS-wide view.

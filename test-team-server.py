@@ -208,6 +208,14 @@ class TeamAccessTest(unittest.TestCase):
                              {"count": 2})
             self.assertEqual(scaling.call_args.args[2:4], ("chris", self.dev))
 
+    def test_monitor_is_reserved_for_server_owner(self):
+        self.grant("maintainer", extras=["logs", "secrets", "actions"])
+        with self.assertRaisesRegex(server.Denied, "Server Owner"):
+            self.member("monitor", storage=True)
+        self.owner("revoke-key", user="chris", fingerprint=self.key)
+        with self.assertRaisesRegex(server.Denied, "Server Owner"):
+            self.member("monitor", storage=True)
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -215,6 +223,59 @@ class TeamAccessTest(unittest.TestCase):
         self.assertEqual(len(server.key_id(public)), 64)
         with self.assertRaises(server.Denied):
             server.key_id(public + '\n')
+
+
+
+class MonitorMetricsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        metrics_spec = importlib.util.spec_from_file_location(
+            "team_monitor", Path(__file__).with_name("team-monitor.py"))
+        cls.metrics = importlib.util.module_from_spec(metrics_spec)
+        metrics_spec.loader.exec_module(cls.metrics)
+
+    def test_cpu_sample_and_shared_filesystem(self):
+        self.assertEqual(self.metrics.cpu_percent((100, 50), (300, 100)), 75)
+        self.assertIsNone(self.metrics.cpu_percent((100, 50), (100, 50)))
+        with tempfile.TemporaryDirectory() as tmp:
+            one, = self.metrics.filesystems([("System", tmp), ("Docker", tmp)])
+            self.assertEqual(one["labels"], ["System", "Docker"])
+            self.assertGreater(one["total"], 0)
+
+    def test_only_reports_owned_container_stats(self):
+        live = "a" * 64
+        other = "b" * 64
+        listings = (f"{live}\tsample-db\trunning\tUp 2 minutes\tsample-development\tdb\n"
+                    f"{other}\tother-db\trunning\tUp 2 minutes\tother-development\tdb")
+        stats = json.dumps({"Container": live, "CPUPerc": "3.4%", "MemUsage": "128MiB / 4GiB"})
+        with patch.object(self.metrics, "run", side_effect=[listings, stats]) as docker:
+            rows = self.metrics.containers({"sample-development"})
+            self.assertEqual([row["name"] for row in rows], ["sample-db"])
+            self.assertEqual(rows[0]["memory"], "128MiB / 4GiB")
+            self.assertIn(live, docker.call_args.args)
+            self.assertNotIn(other, docker.call_args.args)
+
+    def test_measures_only_matching_local_volume_path(self):
+        name = "sample-development_pgdata"
+        expected = {name: ("sample-development", "PostgreSQL", "pgdata")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "volumes" / name / "_data"
+            data.mkdir(parents=True)
+            (data / "sample.dat").write_bytes(b"x" * 8192)
+            volume = {"Name": name, "Driver": "local", "Mountpoint": str(data),
+                      "Labels": {"com.docker.compose.project": "sample-development",
+                                 "com.docker.compose.volume": "pgdata"}}
+            import time
+            deadline = time.monotonic() + 5
+            row = self.metrics.measure_volume(volume, expected, root, deadline)
+            self.assertEqual(row["service"], "PostgreSQL")
+            self.assertGreaterEqual(row["bytes"], 8192)
+            volume["Mountpoint"] = str(root)
+            row = self.metrics.measure_volume(volume, expected, root, deadline)
+            self.assertIsNone(row["bytes"])
+            volume["Labels"]["com.docker.compose.project"] = "other-development"
+            self.assertIsNone(self.metrics.measure_volume(volume, expected, root, deadline))
 
 
 if __name__ == "__main__":
