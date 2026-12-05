@@ -265,6 +265,38 @@ class TeamAccessTest(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertEqual(server.load(state_file)["history"][0]["remote"], "s3://backup/example")
 
+    def test_restore_reserves_new_project_and_uses_recorded_commit(self):
+        self.grant("maintainer", extras=["secrets"])
+        with self.assertRaisesRegex(server.Denied, "Server Owner"):
+            self.member("restore-sources")
+        with self.assertRaisesRegex(server.Denied, "requires a new app name"):
+            self.owner("restore-import", app=self.app, confirmation=self.dev)
+        restore = server.diagnostic_asset("restore")
+        commit = "b" * 40
+        manifest = {"commit": commit, "repository": self.plan["repository"],
+                    "environment": {**self.plan["environments"][1], "appPort": 3000}, "data": ["db", "redis"]}
+        fresh = self.app + "-restore"
+        target = fresh + "-development"
+        with patch.object(server, "diagnostic_asset", return_value=restore), patch.object(
+                restore, "unpack", return_value=contextlib.nullcontext((server.STATE, manifest))), patch.object(
+                server, "INPUT", None, create=True), patch.object(
+                server, "github_source", return_value=contextlib.nullcontext((commit, None))) as gh:
+            original = subprocess.run
+            def runner(args, **kwargs):
+                if args[0] != "bash":
+                    return original(args, **kwargs)
+                self.assertTrue(server.blocked_path(target).exists())
+                self.assertEqual(server.lifecycle_state(target)["state"], "restoring")
+                self.assertEqual(args[-6:], [commit, "", "1", "1", "0", "restore"])
+                return subprocess.CompletedProcess(args, 0)
+            with patch.object(server.subprocess, "run", side_effect=runner):
+                self.assertEqual(self.owner("restore-import", app=fresh, confirmation=target,
+                                            domain="recover.example.com", hostPort=13180), 0)
+            self.assertEqual(gh.call_args.kwargs["pinned_commit"], commit)
+        self.assertFalse(server.blocked_path(target).exists())
+        recovery = next(entry["plan"] for entry in self.owner("list") if entry["plan"]["app"] == fresh)
+        self.assertEqual([env["name"] for env in recovery["environments"]], ["development"])
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -561,6 +593,62 @@ class BackupTest(unittest.TestCase):
             self.assertIn("redis.rdb", {path.name for path in work.iterdir()})
             self.assertTrue((work / ".app.env.launchpad-values").is_file())
             self.assertEqual(json.loads((work / "manifest.json").read_text())["environment"]["appPort"], 3000)
+
+
+
+class RestoreTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.restore = server.diagnostic_asset("restore")
+
+    def archive(self, extra=()):
+        import io
+        import tarfile
+        stream = io.BytesIO()
+        manifest = json.dumps({"format": 1, "files": [], "environment": {"name": "development"},
+                               "data": ["db", "redis"]}).encode()
+        with tarfile.open(fileobj=stream, mode="w:gz") as tar:
+            for name, data in (("manifest.json", manifest), ("postgres.dump", b"PGDMPfixture"),
+                               ("redis.rdb", b"REDISfixture"), *extra):
+                item = tarfile.TarInfo(name)
+                if data is None:
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = "/etc/passwd"
+                    tar.addfile(item)
+                else:
+                    item.size = len(data)
+                    tar.addfile(item, io.BytesIO(data))
+        encrypted_size = stream.tell()
+        stream.seek(0)
+        sha = self.restore.digest(stream)
+        stream.seek(0)
+        return stream, encrypted_size, sha
+
+    def test_restore_checks_archive_integrity_and_managed_snapshots(self):
+        stream, size, sha = self.archive()
+        with self.restore.unpack(stream, size, sha) as (folder, manifest):
+            self.assertEqual(manifest["data"], ["db", "redis"])
+            self.assertEqual((folder / "postgres.dump").read_bytes(), b"PGDMPfixture")
+            self.assertEqual((folder / "redis.rdb").read_bytes(), b"REDISfixture")
+        stream, size, _ = self.archive()
+        with self.assertRaisesRegex(self.restore.RestoreError, "checksum did not match"):
+            with self.restore.unpack(stream, size, "0" * 64):
+                pass
+
+    def test_restore_rejects_traversal_links_and_duplicate_files(self):
+        for extra in (("../escape", b"x"), ("app.env", None), ("postgres.dump", b"PGDMPdifferent")):
+            stream, size, sha = self.archive((extra,))
+            with self.assertRaisesRegex(self.restore.RestoreError, "unexpected path, duplicate file, or link"):
+                with self.restore.unpack(stream, size, sha):
+                    pass
+
+    def test_restore_declines_external_db_env_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "app.env").write_text("DATABASE_URL=postgres://example\n")
+            self.restore.prepare_environment(folder, False)
+            with self.assertRaisesRegex(self.restore.RestoreError, "external database"):
+                self.restore.prepare_environment(folder, True)
 
 
 if __name__ == "__main__":

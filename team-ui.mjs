@@ -20,7 +20,7 @@ const appTarget = (plan, env) => plan.app + '-' + env.name;
 const shortFingerprint = hex => 'SHA256:' + Buffer.from(hex, 'hex').toString('base64').replace(/=+$/, '');
 const validPort = value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
 
-function cacheEntry(project, entry, { vps, ssh }) {
+export function cacheEntry(project, entry, { vps, ssh }) {
   applySharedPlan(project, JSON.stringify(entry.plan), vps, ssh);
   project.plan.teamRevision = entry.revision;
   project.plan.teamArchived = entry.archived ?? [];

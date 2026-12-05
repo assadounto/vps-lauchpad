@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -493,6 +494,16 @@ def lifecycle_projects():
     return entries
 
 
+def restore_is_running(state):
+    if not state or state.get("state") != "restoring":
+        return False
+    try:
+        info = (Path("/proc") / str(state["pid"]) / "stat").read_text().rsplit(")", 1)[1].split()
+        return info[19] == state["started"] and info[0] != "Z"
+    except (OSError, KeyError, IndexError):
+        return False
+
+
 def change_lifecycle(operation, actor, members, request):
     path = plan_path(request.get("app"))
     require_current(path, request.get("revision"))
@@ -513,6 +524,7 @@ def change_lifecycle(operation, actor, members, request):
         for env in chosen:
             target = app + "-" + env["name"]
             state = lifecycle_state(target)
+            require(not restore_is_running(state), "A restore is running for this environment.")
             require((BASE / "team-targets" / target).is_file(),
                     "Migrate the environment to named access before decommissioning.")
             directory = Path("/opt/apps") / app / env["name"]
@@ -701,16 +713,18 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 @contextmanager
-def github_source(repo, branch, token):
+def github_source(repo, branch, token, pinned_commit=None):
     require(matches(re.compile(r"[A-Za-z0-9_-]{16,512}"), token), "GitHub login is required.")
     opener = build_opener(ProxyHandler({}), NoRedirect())
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                "User-Agent": "vps-launchpad"}
     base = "https://api.github.com/repos/" + repo
     try:
-        with opener.open(Request(base + "/branches/" + quote(branch, safe=""), headers=headers), timeout=15) as response:
-            commit = json.loads(response.read(512 * 1024))["commit"]["sha"]
-        require(matches(COMMIT, commit), "GitHub did not return the configured branch commit.")
+        commit = pinned_commit
+        if commit is None:
+            with opener.open(Request(base + "/branches/" + quote(branch, safe=""), headers=headers), timeout=15) as response:
+                commit = json.loads(response.read(512 * 1024))["commit"]["sha"]
+        require(matches(COMMIT, commit), "GitHub did not return a valid commit.")
         try:
             with opener.open(Request(base + "/tarball/" + commit, headers=headers), timeout=15):
                 raise Denied("GitHub did not redirect to its archive service.")
@@ -732,7 +746,7 @@ def github_source(repo, branch, token):
                 file.seek(0)
                 yield commit, file
     except (URLError, TimeoutError):
-        raise Denied("The VPS could not download the configured branch from GitHub. Check repo access and VPS connectivity.") from None
+        raise Denied("The VPS could not download the requested release from GitHub. Check repo access and VPS connectivity.") from None
 
 
 def run_target(operation, env, plan, args, actor, target, fingerprint=None, expected=None, ci_generation=None):
@@ -1126,10 +1140,125 @@ def backup_tick():
     return 0
 
 
+def local_backup_entries():
+    backup = diagnostic_asset("backup")
+    entries = []
+    for path in (TEAM / "backup-jobs").glob("*.json"):
+        target = path.stem
+        split_target(target)
+        for item in load(path, {}).get("history", []):
+            if not item.get("name") or item.get("local") is False:
+                continue
+            try:
+                backup.valid_backup_path(item, target, STATE / "backups")
+            except backup.BackupError:
+                continue
+            entries.append({key: item.get(key) for key in ("name", "commit", "sha256", "time", "bytes")}
+                           | {"target": target})
+    return sorted(entries, key=lambda entry: entry["time"] or "", reverse=True)
+
+
+def restore_source(request):
+    target, name = request.get("target"), request.get("name")
+    split_target(target)
+    require(matches(re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}\.tar\.gz\.age"), name),
+            "Select a recorded encrypted backup.")
+    backup = diagnostic_asset("backup")
+    for item in load(backup_state(target), {}).get("history", []):
+        if item.get("name") == name and item.get("local") is not False:
+            try:
+                archive = backup.valid_backup_path(item, target, STATE / "backups")
+                with archive.open("rb") as source:
+                    shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
+            except backup.BackupError as error:
+                raise Denied(str(error)) from None
+            return 0
+    raise Denied("The local encrypted backup is unavailable.")
+
+
+def restore_deployment(request, actor, fingerprint):
+    restore = diagnostic_asset("restore")
+    app = request.get("app")
+    path = plan_path(app)
+    target = app + "-development"
+    directory = Path("/opt/apps") / app / "development"
+    require(request.get("confirmation") == target, "Confirm the exact new restore target name.")
+    require(not path.exists() and not directory.parent.exists() and not directory.parent.is_symlink(),
+            "Restore requires a new app name on this VPS.")
+    require(not lifecycle_state(target) and not blocked_path(target).exists(),
+            "Choose a new app name with no previous deployment on this VPS.")
+    email = request.get("tlsEmail") or ""
+    require(not email or (matches(EMAIL, email) and len(email) <= 254), "Invalid TLS contact email.")
+    try:
+        with lock("restore"), restore.unpack(INPUT, request.get("bytes"), request.get("sha256")) as (stage, manifest):
+            commit = manifest.get("commit")
+            require(matches(COMMIT, commit), "The backup does not contain a valid deployed Git commit.")
+            previous = manifest["environment"]
+            flags = manifest["data"]
+            env = {"name": "development", "branch": previous.get("branch"), "domain": request.get("domain"),
+                   "hostPort": request.get("hostPort"), "appPort": previous.get("appPort"),
+                   "postgres": "db" in flags, "redis": "redis" in flags,
+                   "prisma": "db" in flags and previous.get("prisma") is True, "actions": False}
+            if previous.get("healthPath"):
+                env["healthPath"] = previous["healthPath"]
+            plan = normalize_plan({"app": app, "repository": manifest.get("repository"),
+                                   "appPort": env["appPort"], "environments": [env]})
+            include_env = request.get("includeEnv") is True
+            restore.prepare_environment(stage, include_env)
+            with github_source(plan["repository"], env["branch"], request.get("githubToken"), pinned_commit=commit) as (_, source):
+                with lock("team"), lock("projects"):
+                    require_owner_key(actor, fingerprint, "to restore encrypted backups")
+                    require(not path.exists() and not directory.parent.exists() and not directory.parent.is_symlink(),
+                            "This restore app name was just taken. Choose another name.")
+                    require(not blocked_path(target).exists(), "The restore target is already blocked.")
+                    check_allocations(plan)
+                    atomic(blocked_path(target), "", 0o644)
+                    info = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+                    save(lifecycle_path(target), {"state": "restoring", "pid": os.getpid(), "started": info[19]})
+                    install_ci_bridge(target)
+                    save(path, plan)
+                audit(actor, "restore", "started", target=target, commit=commit)
+                arguments = [app, "development", env["domain"], str(env["hostPort"]), str(env["appPort"]),
+                             plan["repository"], commit, email, str(int(env["postgres"])), str(int(env["redis"])),
+                             "0", "restore"]
+                runtime = {**bash_env(env.get("healthPath", "/health")),
+                           "LAUNCHPAD_RESTORE_DIR": str(stage), "LAUNCHPAD_RESTORE_ENV": "1" if include_env else "0"}
+                result = subprocess.run(["bash", str(ASSETS / "deploy-remote.sh"), *arguments], env=runtime,
+                                        stdin=source, check=False).returncode
+                with lock("team"), lock("projects"):
+                    if result == 0:
+                        lifecycle_path(target).unlink()
+                        blocked_path(target).unlink()
+                    elif not directory.exists() and not directory.is_symlink():
+                        path.unlink(missing_ok=True)
+                        lifecycle_path(target).unlink(missing_ok=True)
+                        blocked_path(target).unlink(missing_ok=True)
+                        (BASE / "team-targets" / target).unlink(missing_ok=True)
+                    else:
+                        save(lifecycle_path(target), {"state": "restore-failed"})
+                audit(actor, "restore", "succeeded" if result == 0 else f"exit {result}", target=target, commit=commit)
+                if result:
+                    if directory.exists():
+                        print("Restore stopped. The new environment is blocked. Review its restore log or remove the incomplete environment from Access.", file=sys.stderr)
+                    return result
+                print("Launchpad restored " + commit, flush=True)
+                return 0
+    except restore.RestoreError as error:
+        raise Denied(str(error)) from None
+
+
 def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     if request.get("operation") == "monitor" and not ci_target:
         return monitor_server(actor, fingerprint, request.get("storage") is True)
     operation = request.get("operation")
+    if not ci_target and operation in {"restore-import", "restore-sources", "restore-fetch"}:
+        with lock("team"):
+            require_owner_key(actor, fingerprint, "to restore encrypted backups")
+        if operation == "restore-sources":
+            return local_backup_entries()
+        if operation == "restore-fetch":
+            return restore_source(request)
+        return restore_deployment(request, actor, fingerprint)
     if operation == "security-check" and not ci_target:
         return security_report(actor, fingerprint, request.get("sshPort"))
     if not ci_target and operation.startswith("alerts-"):
@@ -1153,7 +1282,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1, "backup": 1}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1, "backup": 1, "restore": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:

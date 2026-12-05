@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.18.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.19.0**.
 
 ## Table of contents
 
@@ -28,6 +28,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 20. [Check VPS security](#check-vps-security)
 21. [Configure Telegram alerts](#configure-telegram-alerts)
 22. [Configure encrypted backups](#configure-encrypted-backups)
+23. [Restore into a fresh environment](#restore-into-a-fresh-environment)
 
 ## Requirements
 
@@ -66,6 +67,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad restore`             | Restore an encrypted backup into a new project on a saved VPS.                                 |
 | `vps-launchpad backup`              | Configure, enqueue, and inspect encrypted local and S3-compatible backups.                    |
 | `vps-launchpad alerts`              | Set up Telegram alerts, approve chats, and manage background health checks.                    |
 | `vps-launchpad monitor`             | Inspect a saved VPS or watch its resources refresh live.                                         |
@@ -407,4 +409,16 @@ Backups contain the deployed commit, a Launchpad project manifest, env files, a 
 
 Encrypted local copies live under `/var/lib/vps-launchpad/backups/<app>-<environment>/`. With S3-only storage, the VPS keeps a temporary encrypted copy until upload verification succeeds. A failed upload keeps that copy and appears in `backup status`. Fix the destination and run `vps-launchpad backup retry` to upload the same archive. A subscribed Telegram environment can report backup failures and recovery. The existing backup-before-deletion option is separate.
 
-The guided restore command is still pending. You need the original age identity to decrypt an archive independently. Keep a recovery key and storage credentials available outside the VPS, and verify restoration before relying on a backup for disaster recovery.
+Keep the original age identity and storage credentials available outside the VPS. Use the restore command to verify recovery before relying on a backup for disaster recovery.
+
+
+## Restore into a fresh environment
+
+Upgrade the Launchpad helper on the destination VPS and any source VPS you will download from, then run `vps-launchpad restore` as a Server Owner. Install `age` and sign in with the GitHub CLI on your laptop. For S3, also install the AWS CLI and configure access to the bucket locally.
+
+1. Select the destination VPS and choose an encrypted Launchpad format-1 backup from a local file, a saved VPS, or S3-compatible storage. The older plaintext archives from permanent deletion use a separate format.
+2. Select your original age recovery key. The CLI decrypts the archive on your laptop, verifies the downloaded checksum when the source provides it, and sends the decrypted archive over SSH. The private age key stays on your laptop. Allow temporary disk space for the downloads and decrypted files.
+3. Choose a **new app name, hostname, and loopback port**. Launchpad creates a new development environment with fresh volumes and credentials. Backed-up app and build env files are opt-in. Copy them only if the credentials and integrations can be used safely in the recovery environment. External database and Redis URLs in those files are rejected.
+4. Confirm the new target. Launchpad imports managed PostgreSQL and Redis data before starting the API, builds from the recorded GitHub commit, and checks its health before publishing the route. Schema migrations and push-to-deploy are skipped for the restore itself. The backup contains a commit, so the original GitHub repository and that commit must still be accessible.
+
+A failed restore before the target is created can be retried with the same fresh name. If data has already been imported or staging files created, the new target stays blocked with its logs on the VPS. After reviewing it, remove the incomplete target from **Access → Archive, restore or delete a project**, or use a different fresh name. External databases, uploaded app files outside the captured data, and third-party services require their own recovery.

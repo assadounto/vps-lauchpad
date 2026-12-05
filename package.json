@@ -1,6 +1,6 @@
 {
   "name": "vps-launchpad",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "private": true,
   "description": "Guided VPS deployment preview for Node.js apps",
   "bin": {
@@ -22,6 +22,9 @@
     "actions.mjs",
     "deploy-services.sh",
     "deploy-replicas.sh",
+    "deploy-restore.sh",
+    "restore.mjs",
+    "team-restore.py",
     "vps-ports.sh",
     "env-source.sh",
     "server-projects.mjs",

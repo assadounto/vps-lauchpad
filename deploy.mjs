@@ -13,6 +13,7 @@ const withPortCheck = script => script.replace('# __LAUNCHPAD_PORT_CHECK__', () 
 const serverHelpers = readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8');
 const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers)
+  .replace('# __LAUNCHPAD_RESTORE_HELPERS__', () => readFileSync(new URL('./deploy-restore.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_REPLICA_HELPERS__', () => readFileSync(new URL('./deploy-replicas.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
 
@@ -23,6 +24,7 @@ export const teamFiles = {
   'manage-remote.sh': manageScript,
   'lifecycle-remote.sh': readFileSync(new URL('./lifecycle-remote.sh', import.meta.url), 'utf8')
     .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers),
+  'team-restore.py': readFileSync(new URL('./team-restore.py', import.meta.url), 'utf8'),
   'team-backup.py': readFileSync(new URL('./team-backup.py', import.meta.url), 'utf8'),
   'team-alerts.py': readFileSync(new URL('./team-alerts.py', import.meta.url), 'utf8'),
   'team-security.py': readFileSync(new URL('./team-security.py', import.meta.url), 'utf8'),

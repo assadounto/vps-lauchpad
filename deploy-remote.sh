@@ -9,6 +9,7 @@ app_port=$5
 repository=$6
 commit=$7
 operation=${12:-deploy}
+restore_source=${LAUNCHPAD_RESTORE_DIR:-}
 requested=${13:-1}
 tls_email=${8:-}
 postgres=${9:-0}
@@ -26,7 +27,7 @@ if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
       ! $host_port =~ ^[0-9]{1,5}$ || ! $app_port =~ ^[0-9]{1,5}$ ||
       ! $repository =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ||
       ! $commit =~ ^[0-9a-f]{40}$ ||
-      ! $postgres =~ ^[01]$ || ! $redis =~ ^[01]$ || ! $prisma =~ ^[01]$ || ! $operation =~ ^(deploy|scale)$ || ! $requested =~ ^[1-8]$ ]]; then
+      ! $postgres =~ ^[01]$ || ! $redis =~ ^[01]$ || ! $prisma =~ ^[01]$ || ! $operation =~ ^(deploy|scale|restore)$ || ! $requested =~ ^[1-8]$ ]]; then
   echo "Invalid deployment settings." >&2
   exit 1
 fi
@@ -37,7 +38,7 @@ done
 
 exec 9>/run/lock/vps-launchpad.lock
 flock -n 9 || { echo "Another Launchpad deployment is running. Retry after it finishes." >&2; exit 1; }
-[[ ! -f /usr/local/lib/vps-launchpad/blocked-targets/$project ]] ||
+[[ $operation == restore || ! -f /usr/local/lib/vps-launchpad/blocked-targets/$project ]] ||
   { echo "This environment is archived or deleted." >&2; exit 1; }
 
 work=$(mktemp -d)
@@ -52,6 +53,7 @@ route_upstreams=()
 # __LAUNCHPAD_ENV_SOURCE__
 # __LAUNCHPAD_SERVICE_HELPERS__
 # __LAUNCHPAD_REPLICA_HELPERS__
+# __LAUNCHPAD_RESTORE_HELPERS__
 
 compose() {
   local compose_file=$1
@@ -147,6 +149,10 @@ else
   prepare_docker
 fi
 prepare_proxy
+if [[ $operation == restore ]]; then
+  phase='restore preflight'
+  restore_preflight
+fi
 
 install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
 printf '%s\n' "$repository" "$domain" "$host_port" > "$work/owner"
@@ -167,6 +173,9 @@ else
   owner_staging=$(mktemp -d "$(dirname "$directory")/.launchpad.XXXXXX")
   install -m 0644 "$work/owner" "$owner_staging/.launchpad-owner"
   mv -T -- "$owner_staging" "$directory"
+fi
+if [[ $operation == restore ]]; then
+  copy_restore_env
 fi
 
 log="$directory/${operation}.log"
@@ -412,7 +421,15 @@ fi
 publish_compose
 
 phase='managed services and Prisma migrations'
+if [[ $operation == restore && $redis == 1 ]]; then
+  phase='Redis data restore'
+  restore_redis
+fi
 start_services
+if [[ $operation == restore && $postgres == 1 ]]; then
+  phase='PostgreSQL data restore'
+  restore_postgres
+fi
 phase='application startup and health check'
 if (( ${#replica_ports[@]} > 1 )) && [[ -f $pending/previous.caddy &&
     $(sed -n '2p' "$pending/previous.owner") == "$domain" &&
