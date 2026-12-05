@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.11.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.11.1**.
 
 ## Table of contents
 
@@ -264,3 +264,5 @@ On the original machine, run `setup`, open the saved project, and choose **Publi
 On the second machine, run `setup` → **Connect to an existing Launchpad server**, connect using the VPS administrator, and select the published project. Launchpad saves the plan locally and enrolls that machine's own deploy key. Subsequent deploys refresh shared settings over that key and still use the operator's own GitHub login to fetch code. Importing a shared plan does not install or reconfigure GitHub Actions.
 
 To share an edit, choose **Save shared changes to VPS**. Launchpad checks that the VPS copy hasn't changed since you last synced. If it has, reconnect through setup and review the current plan before publishing. Deployment is a separate operation. A published plan lives under `/var/lib/vps-launchpad/projects/`. Runtime and build secrets, credentials, private keys, and local release records are excluded.
+
+The interactive terminal highlights headings, default choices, passed checks and failures. During deploy it marks DNS, VPS access, release startup and public HTTPS as separate steps. Set `NO_COLOR=1` for plain output. Build and container logs keep their original output wherever possible.

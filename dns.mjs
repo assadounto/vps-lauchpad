@@ -1,5 +1,6 @@
 import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { heading, style } from './terminal.mjs';
 
 export function normalizeHostname(value) {
   return value.toLowerCase().replace(/\.$/, '');
@@ -26,10 +27,10 @@ export function dnsRecords(plan) {
 }
 
 export function showDns(records) {
-  console.log('\nDNS setup\n─────────');
+  heading('DNS setup');
   console.log('Open the DNS settings for each hostname and add these records with your provider’s default TTL.');
   const nameWidth = Math.max(4, ...records.map(record => record.domain.length));
-  console.log('  ' + 'Name'.padEnd(nameWidth) + '  Type   Value');
+  console.log('  ' + style('Name'.padEnd(nameWidth) + '  Type   Value', '1'));
   for (const { domain, type, value } of records) {
     console.log('  ' + domain.padEnd(nameWidth) + '  ' + type.padEnd(5) + '  ' + value);
   }

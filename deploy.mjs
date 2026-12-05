@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { status } from './terminal.mjs';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -121,7 +122,7 @@ export async function checkHttps(domain) {
       const response = await fetch(url, { signal: AbortSignal.timeout(4000), redirect: 'error' });
       await response.body?.cancel();
       if (response.ok) {
-        console.log('HTTPS health check passed: ' + url);
+        status('ok', 'HTTPS health check passed: ' + url);
         return true;
       }
     } catch {
@@ -129,8 +130,7 @@ export async function checkHttps(domain) {
     }
     if (attempt < 7) await new Promise(resolve => setTimeout(resolve, 2000));
   }
-  console.warn('Container health passed on the VPS. Public HTTPS is still unverified: ' + url
-    + '. Check DNS and Caddy on the server.');
+  status('warn', 'Public HTTPS is still unverified: ' + url + '. Check DNS and the VPS proxy.');
   process.exitCode = 1;
   return false;
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { banner, deploymentCheck, diagnostic, heading as section, menuRow, status, style } from './terminal.mjs';
 import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns, inspectDns } from './dns.mjs';
@@ -11,7 +12,7 @@ import { Writable } from 'node:stream';
 import { parseEnv } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { stdin, stdout } from 'node:process';
+import { stdin, stderr, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -58,15 +59,10 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-function section(title, hint) {
-  console.log('\n' + title + '\n' + '─'.repeat(title.length));
-  if (hint) console.log('  ' + hint);
-}
-
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness' })[mode]);
-  console.log('Press Enter to keep the value shown in brackets.');
+  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness' })[mode]);
+  console.log('  Press Enter to accept the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
     write(chunk, encoding, done) {
@@ -126,9 +122,9 @@ async function wizard(mode, showFiles) {
     const defaultValue = fallback != null && validate(String(fallback)) ? String(fallback) : '';
     if (hint) console.log('  ' + hint);
     for (;;) {
-      const value = (await prompt.question('  ' + label + (defaultValue ? ' [' + defaultValue + ']' : '') + ': ')).trim() || defaultValue;
+      const value = (await prompt.question('  ' + style(label, '1') + (defaultValue ? ' ' + style('[' + defaultValue + ']', '36') : '') + ': ')).trim() || defaultValue;
       if (validate(value)) return value;
-      console.log('  ' + (typeof error === 'function' ? error(value) : error ?? 'Try again with one of the choices above.'));
+      status('warn', typeof error === 'function' ? error(value) : error ?? 'Try again with one of the choices above.');
     }
   }
 
@@ -142,13 +138,13 @@ async function wizard(mode, showFiles) {
       const matches = choices.filter(choice => choice.toLowerCase().includes(filter));
       const visible = matches.slice(page * pageSize, (page + 1) * pageSize);
       if (!visible.length) console.log('  No matches. Type ! to show all choices.');
-      visible.forEach((choice, index) => console.log('    ' + (index + 1) + ') ' + choice));
+      const defaultIndex = Math.max(0, visible.indexOf(preferred));
+      visible.forEach((choice, index) => menuRow(index + 1, choice, index === defaultIndex));
       const canNext = (page + 1) * pageSize < matches.length;
       if (choices.length > pageSize || filter) {
         console.log('  ' + (page > 0 ? '< previous · ' : '') + (canNext ? '> next · ' : '') + '/text search · ! show all');
       }
-      const index = visible.indexOf(preferred);
-      const value = await ask(label, visible.length ? String(index < 0 ? 1 : index + 1) : '', input =>
+      const value = await ask(label, visible.length ? String(defaultIndex + 1) : '', input =>
         (/^\d+$/.test(input) && Number(input) >= 1 && Number(input) <= visible.length)
           || (input === '<' && page > 0) || (input === '>' && canNext) || input === '!'
           || (input.startsWith('/') && input.slice(1).trim().length > 0),
@@ -167,7 +163,7 @@ async function wizard(mode, showFiles) {
     showDns(records);
     for (;;) {
       const results = await checkDns(records, plan.vps);
-      results.forEach(result => console.log('  ' + result.message));
+      results.forEach(result => status(result.state === 'verified' ? 'ok' : 'warn', result.message));
       if (results.every(result => result.state === 'verified')) return;
       console.log('  Update the records at your DNS provider. You can save setup while DNS is pending.');
       if (!(await yes('Check DNS again', 'n'))) return;
@@ -253,7 +249,7 @@ async function wizard(mode, showFiles) {
           if (!local?.actions) project.shared.imported = true;
           saveProject(project);
           for (const env of project.plan.environments) enrollManagement(project.plan, env, undefined, socket);
-          console.log('Project synced and this machine enrolled. Run vps-launchpad deploy.');
+          status('ok', "Project synced and this machine enrolled. Run vps-launchpad deploy.");
         });
         return;
       }
@@ -326,16 +322,16 @@ async function wizard(mode, showFiles) {
           if (!findings.length || findings.some(line => !/^(PASS|WARN|FAIL|INFO) /.test(line))) {
             throw new Error('Unrecognized VPS diagnostic response.');
           }
-          console.log('  PASS SSH authenticated with the saved deploy key.');
+          status('ok', 'SSH authenticated with the saved deploy key.');
           for (const finding of findings) {
-            console.log('  ' + finding);
+            diagnostic(finding);
             if (finding.startsWith('FAIL ')) blocked = true;
           }
         } catch {
           try {
             const portStatus = manage(plan, env, 'port-check', env.hostPort + '\n');
             if (!['available', 'occupied'].includes(portStatus)) throw new Error('No VPS port status.');
-            console.log('  PASS SSH authenticated with the saved deploy key.');
+            status('ok', 'SSH authenticated with the saved deploy key.');
             console.log(portStatus === 'available'
               ? '  PASS VPS port ' + env.hostPort + ' is available or assigned to this app.'
               : '  FAIL VPS port ' + env.hostPort + ' is busy. Pick a different port in Setup or Deploy.');
@@ -532,7 +528,7 @@ async function wizard(mode, showFiles) {
         run('publish', current.app, project.shared?.revision ?? 'none', Buffer.from(raw).toString('base64'), current.repository);
         applySharedPlan(project, raw, current.vps, current.ssh);
         save();
-        console.log('Shared project settings saved on the VPS.');
+        status('ok', "Shared project settings saved on the VPS.");
         for (const env of project.plan.environments) {
           enrollManagement(project.plan, env, undefined, socket);
         }
@@ -691,7 +687,7 @@ async function wizard(mode, showFiles) {
               if (release) release.status = 'branch changed; deploy required';
               options[index] = env.name + ' · ' + branch + ' · ' + env.domain;
               save();
-              console.log('  Branch saved. Run deploy to release the new branch.');
+              status('ok', "Branch saved. Run deploy to release the new branch.");
             }
           } else if (action === 1) {
             if (installed) {
@@ -726,7 +722,7 @@ async function wizard(mode, showFiles) {
               saveSetting(env, 'hostPort', hostPort);
               if (sameWorkflow) installed.signature = actionsSignature(plan, env);
               save();
-              console.log('  Ports saved. Run deploy to update the container and its proxy route.');
+              status('ok', "Ports saved. Run deploy to update the container and its proxy route.");
             }
           } else {
             const postgres = await yes('Provision PostgreSQL', env.postgres ? 'y' : 'n',
@@ -737,7 +733,7 @@ async function wizard(mode, showFiles) {
             saveSetting(env, 'redis', redis);
             saveSetting(env, 'prisma', prisma);
             save();
-            console.log('  Service options saved. They take effect on the next deployment.');
+            status('ok', "Service options saved. They take effect on the next deployment.");
           }
         }
       }
@@ -881,7 +877,7 @@ async function wizard(mode, showFiles) {
       }
       applySharedPlan(project, raw, current.vps, current.ssh);
       save();
-      console.log('Shared project settings refreshed from the VPS.');
+      status('ok', "Shared project settings refreshed from the VPS.");
     }
     const plan = project.plan;
     showPlan(plan, showFiles);
@@ -897,7 +893,7 @@ async function wizard(mode, showFiles) {
       if (await yes('Publish this project to the VPS so another machine can discover it', 'n')) {
         await publishProject();
       }
-      console.log('Project saved. Run vps-launchpad deploy when you are ready.');
+      status('ok', "Project saved. Run vps-launchpad deploy when you are ready.");
       return;
     }
     if (mode !== 'deploy') return;
@@ -910,11 +906,12 @@ async function wizard(mode, showFiles) {
     section('Deploy target', 'Only the environment you select will be deployed.');
     const selected = await pick('Environment', labels, labels[1]);
     const env = plan.environments[labels.indexOf(selected)];
+    deploymentCheck(1, 'Check the public hostname');
     let hostname = env.domain;
     for (;;) {
       const record = dnsRecords({ ...plan, environments: [{ ...env, domain: hostname }] })[0];
       const dns = await inspectDns(record, plan.vps);
-      console.log('  ' + dns.message);
+      status(dns.state === 'verified' ? 'ok' : 'warn', dns.message);
       if (dns.state === 'verified') break;
 
       showDns([record]);
@@ -953,10 +950,11 @@ async function wizard(mode, showFiles) {
     if (env.prisma) console.log('  Runs Prisma migrations before updating the app. App rollback does not undo database migrations.');
     if (!(await yes('Deploy this environment now', 'n',
       'Launchpad registers a deploy key if needed, then checks Docker and Caddy and installs missing packages on supported servers.'))) {
-      console.log('Deployment canceled. Project is saved.');
+      status('info', "Deployment canceled. Project is saved.");
       return;
     }
 
+    deploymentCheck(2, 'Check SSH access and VPS port');
     prompt.close();
     let preflightArgs;
     let portStatus;
@@ -972,7 +970,10 @@ async function wizard(mode, showFiles) {
     }
     let candidate = env.hostPort;
     for (;;) {
-      if (portStatus === 'available') break;
+      if (portStatus === 'available') {
+        status('ok', 'SSH reached the VPS; port ' + candidate + ' is available or already assigned to this app.');
+        break;
+      }
       if (portStatus !== 'occupied') throw new Error('Unexpected response while checking the VPS port.');
       section('VPS port is busy', 'Port ' + candidate + ' is already in use. Enter a different loopback port, or 0 to cancel.');
       candidate = Number(await ask('Replacement VPS port', '', value =>
@@ -980,7 +981,7 @@ async function wizard(mode, showFiles) {
           && Number(value) !== candidate && plan.environments.every(item => item === env || item.hostPort !== Number(value))),
       { error: 'Choose a different port from 1024 to 65535 that is not assigned to another environment, or enter 0.' }));
       if (candidate === 0) {
-        console.log('Deployment canceled. The saved port is unchanged.');
+        status('info', "Deployment canceled. The saved port is unchanged.");
         return;
       }
       portStatus = manage(plan, env, 'port-check', candidate + '\n', preflightArgs);
@@ -1008,6 +1009,7 @@ async function wizard(mode, showFiles) {
     project.releases[env.name] = release;
     save();
     try {
+      deploymentCheck(3, 'Build and start the selected release');
       release.commit = await deploy(plan, env, plan.ssh, async () => {
         const tlsPrompt = createInterface({ input: stdin, output: stdout });
         try {
@@ -1033,14 +1035,17 @@ async function wizard(mode, showFiles) {
       if (!release.commit) {
         release.status = 'waiting for HTTPS approval';
         save();
-        console.log('Deployment paused. Run vps-launchpad deploy when you are ready to set up HTTPS.');
+        status('warn', "Deployment paused. Run vps-launchpad deploy when you are ready to set up HTTPS.");
         return;
       }
+      status('ok', 'The app passed its VPS health check.');
       release.status = 'VPS healthy, HTTPS unverified';
       save();
+      deploymentCheck(4, 'Verify public HTTPS');
       if (await checkHttps(env.domain)) {
         release.status = 'live';
         save();
+        status('ok', env.name + ' is live at https://' + env.domain + ' · ' + release.commit.slice(0, 12));
         await configureActions(env);
       }
     } catch (error) {
@@ -1156,7 +1161,7 @@ function showPlan(plan, showFiles) {
 try {
   if (args.length === 1 && args[0] === 'login') {
     connectGitHub();
-    console.log('GitHub connected. Run vps-launchpad to choose a repository.');
+    status('ok', "GitHub connected. Run vps-launchpad to choose a repository.");
   } else if (emailOptions.length > 1
       || Boolean(tlsEmail) !== acmeTerms
       || (emailOptions.length && !isTlsEmail(tlsEmail))
@@ -1188,6 +1193,6 @@ try {
     }
   }
 } catch (error) {
-  console.error('VPS Launchpad: ' + error.message);
+  status('error', 'VPS Launchpad: ' + error.message, { stream: stderr });
   process.exitCode = 1;
 }
