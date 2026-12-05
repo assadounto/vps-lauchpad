@@ -563,13 +563,13 @@ async function wizard(mode, showFiles) {
       save();
     }
 
-    async function configureActions(env) {
+    async function configureActions(env, refresh = false) {
       if (!env.actions || project.shared?.imported) return;
       const plan = project.plan;
       const signature = actionsSignature(plan, env);
       const existing = project.actions?.[env.name];
-      if (existing?.signature === signature) return;
-      if (existing) {
+      if (!refresh && existing?.signature === signature) return;
+      if (existing && existing.signature !== signature) {
         console.log('GitHub Actions already exists for a previous configuration. Disable the old workflow and review its environment in GitHub before setting up another.');
         return;
       }
@@ -692,7 +692,11 @@ async function wizard(mode, showFiles) {
           } else if (action === 1) {
             if (installed) {
               console.log('  Workflow: ' + installed.path);
-              console.log('  Manage the installed workflow in GitHub Actions.');
+              if (await yes('Update this workflow to use GitHub environment secrets', 'n',
+                'This saves the VPS connection details as secrets and updates the generated workflow. The commit may trigger a deploy.')) {
+                connectGitHub();
+                await configureActions(env, true);
+              }
               continue;
             }
             const enabled = await yes('Enable GitHub Actions', env.actions ? 'y' : 'n',

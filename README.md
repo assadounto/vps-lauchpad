@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.11.1**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.11.2**.
 
 ## Table of contents
 
@@ -214,11 +214,11 @@ Older server helpers can require an administrator login to enable a new manageme
 | Deployment environment | `launchpad-griotiq-backend-development`                       |
 | Allowed branch         | `dev`                                                         |
 | Workflow               | `.github/workflows/launchpad-griotiq-backend-development.yml` |
-| Environment secrets    | `LAUNCHPAD_SSH_KEY`, `LAUNCHPAD_KNOWN_HOSTS`                  |
+| Environment secrets    | `LAUNCHPAD_SSH_KEY`, `LAUNCHPAD_KNOWN_HOSTS`, `LAUNCHPAD_VPS_HOST`, `LAUNCHPAD_SSH_PORT`, `LAUNCHPAD_SSH_USER`, `LAUNCHPAD_DEPLOY_TARGET`, `LAUNCHPAD_HEALTH_URL`                  |
 
 A private personal repo needs owner access and a GitHub plan that supports private deployment environments. The account also needs permissions to write workflow files and configure branch rules and secrets. If you can push as a collaborator but GitHub returns `404` during setup, the owner may have to complete this part. A guided handoff between a repo owner and a separate VPS administrator is not currently implemented. Manual Deploy remains available.
 
-Use GitHub’s Actions settings to disable an installed workflow. Turning off a local preference does not remove the workflow or its secrets. If the workflow is already installed, deploy once from the CLI after changing services so the server helper receives the new settings.
+For an existing Launchpad-generated workflow, open **Setup → Push-to-deploy** and choose to update it to use GitHub environment secrets. Launchpad preserves your existing deployment key and leaves customized workflow files alone. Older commits may still contain the previous connection settings. Use GitHub’s Actions settings to disable an installed workflow. Turning off a local preference does not remove the workflow or its secrets. If the workflow is already installed, deploy once from the CLI after changing services so the server helper receives the new settings.
 
 ## Files and credentials
 
