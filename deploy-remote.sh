@@ -8,6 +8,8 @@ host_port=$4
 app_port=$5
 repository=$6
 commit=$7
+operation=${12:-deploy}
+requested=${13:-1}
 tls_email=${8:-}
 postgres=${9:-0}
 redis=${10:-0}
@@ -24,7 +26,7 @@ if [[ ! $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ ||
       ! $host_port =~ ^[0-9]{1,5}$ || ! $app_port =~ ^[0-9]{1,5}$ ||
       ! $repository =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ||
       ! $commit =~ ^[0-9a-f]{40}$ ||
-      ! $postgres =~ ^[01]$ || ! $redis =~ ^[01]$ || ! $prisma =~ ^[01]$ ]]; then
+      ! $postgres =~ ^[01]$ || ! $redis =~ ^[01]$ || ! $prisma =~ ^[01]$ || ! $operation =~ ^(deploy|scale)$ || ! $requested =~ ^[1-8]$ ]]; then
   echo "Invalid deployment settings." >&2
   exit 1
 fi
@@ -43,16 +45,36 @@ image="$project:$commit-${work##*.}"
 transaction=0
 summary=${LAUNCHPAD_DEPLOY_SUMMARY:-0}
 phase='VPS prerequisites'
+route_upstreams=()
 
 # __LAUNCHPAD_SERVER_HELPERS__
 # __LAUNCHPAD_PORT_CHECK__
 # __LAUNCHPAD_ENV_SOURCE__
 # __LAUNCHPAD_SERVICE_HELPERS__
+# __LAUNCHPAD_REPLICA_HELPERS__
 
 compose() {
   local compose_file=$1
   shift
   docker compose --project-name "$project" -f "$compose_file" "$@"
+}
+
+stage_recovery() {
+  mkdir -- "$work/transaction"
+  cp -- "$directory/.launchpad-owner" "$work/transaction/previous.owner"
+  printf '%s\n' "$config" > "$work/transaction/proxy"
+  if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
+  if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
+}
+
+publish_compose() {
+  local staging
+  staging=$(mktemp -d "$directory/.pending.XXXXXX")
+  cp -a -- "$work/transaction/." "$staging/"
+  mv -T -- "$staging" "$pending"
+  transaction=1
+  install -m 0600 "$work/compose.yml" "$directory/compose.next"
+  mv -fT -- "$directory/compose.next" "$active"
 }
 
 clear_pending() {
@@ -116,7 +138,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "Checking VPS software and HTTPS routing."
-prepare_docker
+if [[ $operation == scale ]]; then
+  proxy_existing_only=1
+  [[ -f $active && ! -L $active && -f $directory/.launchpad-owner ]] ||
+    { echo "Deploy this environment once before scaling." >&2; exit 1; }
+  docker info >/dev/null
+else
+  prepare_docker
+fi
 prepare_proxy
 
 install -d -m 0755 -- "$(dirname "$directory")" "$site_dir"
@@ -140,9 +169,9 @@ else
   mv -T -- "$owner_staging" "$directory"
 fi
 
-log="$directory/deploy.log"
+log="$directory/${operation}.log"
 [[ ! -L $log ]] || { echo "Invalid deployment log path." >&2; exit 1; }
-if [[ -f $log ]]; then mv -fT -- "$log" "$directory/deploy.previous.log"; fi
+if [[ -f $log ]]; then mv -fT -- "$log" "$directory/${operation}.previous.log"; fi
 install -m 0600 /dev/null "$log"
 if [[ $summary == 1 ]]; then
   cat -- "$work/prerequisites.log" > "$log"
@@ -150,7 +179,11 @@ if [[ $summary == 1 ]]; then
 else
   exec > >(tee -a -- "$log" 9>&-) 2>&1
 fi
-printf '[%s] Deploying %s at %s\n' "$(date -u +%FT%TZ)" "$project" "$commit"
+if [[ $operation == scale ]]; then
+  printf '[%s] Scaling %s to %s replica(s)\n' "$(date -u +%FT%TZ)" "$project" "$requested"
+else
+  printf '[%s] Deploying %s at %s\n' "$(date -u +%FT%TZ)" "$project" "$commit"
+fi
 
 phase='interrupted deployment recovery'
 if [[ -d $pending ]]; then
@@ -168,6 +201,47 @@ elif [[ $? == 1 ]]; then
 else
   echo "Could not check VPS port $host_port." >&2
   exit 1
+fi
+
+read_replica_ports "$active"
+old_ports=("${replica_ports[@]}")
+if [[ $operation == scale ]]; then
+  phase='replica scaling'
+  [[ -f $site && ! -L $site && $(sed -n '2p' "$directory/.launchpad-owner") == "$domain" &&
+     ${old_ports[0]} == "$host_port" ]] || { echo "Deploy your current domain and port settings before scaling." >&2; exit 1; }
+  [[ ${LAUNCHPAD_PREVIOUS_REPLICAS:-} == "${#old_ports[@]}" ]] ||
+    { echo "The replica count changed. Refresh the scale menu and retry." >&2; exit 1; }
+  if (( requested == ${#old_ports[@]} )); then
+    echo "Already running with $requested configured replica(s)."
+    exit 0
+  fi
+  if [[ -n $proxy_network ]]; then
+    grep -Fxq "$(printf '    name: "%s"' "$proxy_network")" "$active" ||
+      { echo "Deploy once with the current proxy network before scaling." >&2; exit 1; }
+  fi
+  replica_ports=("${old_ports[@]:0:requested}")
+  allocate_replicas "$requested"
+  install -d -m 0755 /usr/local/lib/vps-launchpad/scaled-targets
+  touch "/usr/local/lib/vps-launchpad/scaled-targets/$project"
+  stage_recovery
+  render_replicas "$active" "$work/compose.yml"
+  compose "$work/compose.yml" config --quiet
+  publish_compose
+  for index in "${!replica_ports[@]}"; do
+    if (( index >= ${#old_ports[@]} )); then
+      compose "$active" up -d --no-deps "$(replica_name "$index")"
+    fi
+    health_on_port "${replica_ports[$index]}"
+  done
+  touch "$pending/proxy-touched"
+  route_replicas
+  for ((index=requested; index < ${#old_ports[@]}; index++)); do
+    compose "$pending/previous.yml" rm --stop --force "$(replica_name "$index")"
+  done
+  clear_pending
+  transaction=0
+  echo "Configured $requested healthy replica(s)."
+  exit 0
 fi
 
 phase='source extraction and image build'
@@ -263,11 +337,7 @@ fi
 
 
 phase='Compose configuration'
-mkdir -- "$work/transaction"
-cp -- "$directory/.launchpad-owner" "$work/transaction/previous.owner"
-printf '%s\n' "$config" > "$work/transaction/proxy"
-if [[ -f $active ]]; then cp -- "$active" "$work/transaction/previous.yml"; fi
-if [[ -f $site ]]; then cp -- "$site" "$work/transaction/previous.caddy"; fi
+stage_recovery
 install -m 0600 /dev/null "$work/compose.yml"
 cat > "$work/compose.yml" <<COMPOSE
 services:
@@ -313,6 +383,16 @@ networks:
 COMPOSE
 fi
 append_volumes >> "$work/compose.yml"
+replica_ports=("$host_port" "${old_ports[@]:1}")
+if (( ${#replica_ports[@]} > 1 )); then
+  for index in "${!replica_ports[@]}"; do
+    check_vps_port "${replica_ports[$index]}" "$(replica_name "$index")" ||
+      { echo "Replica port ${replica_ports[$index]} is occupied." >&2; exit 43; }
+  done
+  render_replicas "$work/compose.yml" "$work/compose.replicas"
+  mv -T -- "$work/compose.replicas" "$work/compose.yml"
+fi
+
 if ! compose "$work/compose.yml" config --quiet >/dev/null 2>&1; then
   if [[ -n $release_env ]]; then rm -f -- "$release_env"; fi
   echo "Docker Compose rejected the generated configuration. App variables and managed services require Compose 2.30 or newer." >&2
@@ -329,41 +409,37 @@ else
   exit 1
 fi
 
-transaction=1
-# Publish the recovery marker on the same filesystem as the deployment.
-staging=$(mktemp -d "$directory/.pending.XXXXXX")
-cp -a -- "$work/transaction/." "$staging/"
-mv -T -- "$staging" "$pending"
-install -m 0600 "$work/compose.yml" "$directory/compose.next"
-mv -f -- "$directory/compose.next" "$active"
+publish_compose
 
 phase='managed services and Prisma migrations'
 start_services
 phase='application startup and health check'
-compose "$active" up -d --remove-orphans
-healthy=0
-for ((attempt=1; attempt<=15; attempt++)); do
-  if curl --fail --silent --max-time 3 "http://127.0.0.1:$host_port$health_path" >/dev/null; then
-    healthy=1
-    break
-  fi
-  sleep 2
-done
-if (( ! healthy )); then
-  compose "$active" logs --tail 30
-  echo "App did not respond successfully at $health_path." >&2
-  exit 1
+if (( ${#replica_ports[@]} > 1 )) && [[ -f $pending/previous.caddy &&
+    $(sed -n '2p' "$pending/previous.owner") == "$domain" &&
+    "${old_ports[*]}" == "${replica_ports[*]}" ]] &&
+    grep -Fxq "$(printf '      - "127.0.0.1:%s:%s"' "$host_port" "$app_port")" "$pending/previous.yml" &&
+    { [[ $proxy_kind != nginx ]] || [[ -s $nginx_cert/fullchain.pem && -s $nginx_cert/privkey.pem ]]; }; then
+  touch "$pending/proxy-touched"
+  for index in "${!replica_ports[@]}"; do
+    route_replicas "$index"
+    compose "$active" up -d --no-deps "$(replica_name "$index")"
+    health_on_port "${replica_ports[$index]}"
+    route_replicas
+  done
+  compose "$active" up -d --no-recreate --remove-orphans
+else
+  compose "$active" up -d --remove-orphans
+  for port in "${replica_ports[@]}"; do health_on_port "$port"; done
 fi
 
 phase='proxy routing and TLS'
 touch "$pending/proxy-touched"
 if [[ $proxy_kind == nginx ]]; then
+  route_upstreams=()
+  for index in "${!replica_ports[@]}"; do route_upstreams+=("$(replica_upstream "$index")"); done
   finish_nginx_site
 else
-  printf '%s {\n  reverse_proxy %s\n}\n' "$domain" "$upstream" > "$work/site"
-  install -m 0644 "$work/site" "$site.next"
-  mv -f -- "$site.next" "$site"
-  write_proxy_config
+  route_replicas
 fi
 
 # The route is ready. Commit its hostname before clearing the rollback journal.

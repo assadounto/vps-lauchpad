@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.13.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.14.0**.
 
 ## Table of contents
 
@@ -23,6 +23,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 15. [Share project settings through the VPS](#share-project-settings-through-the-vps)
 16. [Team access and migration](#team-access-and-migration)
 17. [Archive, restore, or delete a VPS project](#archive-restore-or-delete-a-vps-project)
+18. [Scale replicas on one VPS](#scale-replicas-on-one-vps)
 
 ## Requirements
 
@@ -61,6 +62,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad scale`               | Inspect app replicas and change their count on the current VPS.                                  |
 | `vps-launchpad access`              | Set up a named owner, onboard teammates, edit access, and view the VPS audit log.                |
 | `vps-launchpad env`                 | Manage runtime and Docker build variables for one environment.                                  |
 | `vps-launchpad deploy`              | Deploy or update the selected environment from its saved branch.                                |
@@ -330,3 +332,16 @@ Update the CLI, then run `vps-launchpad access` → **Set up or upgrade a team s
 If cleanup fails, the affected target stays blocked. Read the command output, resolve the VPS error, and retry the same operation. Other environments and projects keep their own routes and data. After deleting one environment, the owner can add it again from the remaining project's setup. After deleting the entire project, create a new project through setup. Configure fresh app variables and GitHub Actions credentials.
 
 You can also choose to remove the generated workflow and its Launchpad environment secrets from GitHub during permanent deletion. Launchpad checks that the workflow matches its generated version before deleting it. The GitHub source repository and DNS records stay in place. Shared proxy services and their certificate storage stay available. Use **Delete a saved project** in setup when you only want to remove a local plan.
+
+
+## Scale replicas on one VPS
+
+1. Update the CLI and run `access` → **Set up or upgrade a team server** once to update the server helper. Migrate legacy projects to named access before scaling.
+2. Deploy the environment once. Then run `vps-launchpad scale` and choose the project and environment. Launchpad lists each replica's health and loopback port.
+3. As a Maintainer or Server Owner, select **Change replica count on this VPS** and enter 1–8. Launchpad uses free VPS loopback ports and the current release. New replicas must pass the configured health path before the existing Caddy or Nginx route is updated.
+
+The public URL stays the same. Replicas use the same environment variables, PostgreSQL, and Redis as the original app. They also need shared sessions and storage if your application uses them. Scaling does not rerun migrations.
+
+The Compose configuration holds the replica count and loopback ports. Later CLI and GitHub Actions deployments preserve those replicas. When the existing route and port mappings are compatible, Launchpad removes one replica from the route, updates it, checks its health, then puts it back before proceeding. A failed rollout stops and attempts to restore the previous Compose and proxy configuration. Treat Prisma migrations as a shared schema change and keep them compatible with both app versions during a rolling deployment. Changes to the proxy, hostname, or port mapping can require a full restart.
+
+This command is for a single VPS. It uses the server's available CPU and memory and keeps the existing data services in place.

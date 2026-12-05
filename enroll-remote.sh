@@ -53,6 +53,7 @@ if [[ $# == 1 || $# == 2 ]]; then
   exec sudo -n -- "$base/ci-$target"
 fi
 [[ ! -f $base/legacy-personal-retired ]] || exit 1
+[[ ! -f $base/scaled-targets/$target ]] || { echo "Use your named SSH account for this scaled environment." >&2; exit 1; }
 exec sudo -n -- "/usr/local/lib/vps-launchpad/deploy-$target"
 DISPATCH
 

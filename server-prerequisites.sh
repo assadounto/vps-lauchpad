@@ -166,8 +166,17 @@ reload_nginx() {
 }
 
 write_nginx_site() {
-  local mode=$1
+  local mode=$1 destination="127.0.0.1:$host_port"
+  local pool="launchpad_${project//-/_}"
   {
+    if [[ $mode == https && ${#route_upstreams[@]} -gt 1 ]]; then
+      printf 'upstream %s {\n' "$pool"
+      printf '    server %s max_fails=1 fail_timeout=10s;\n' "${route_upstreams[@]}"
+      printf '}\n'
+      destination=$pool
+    elif [[ $mode == https && ${#route_upstreams[@]} == 1 ]]; then
+      destination=${route_upstreams[0]}
+    fi
     printf 'server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n' "$domain"
     cat <<NGINX
     location ^~ /.well-known/acme-challenge/ {
@@ -190,7 +199,7 @@ server {
     ssl_certificate $nginx_cert/fullchain.pem;
     ssl_certificate_key $nginx_cert/privkey.pem;
     location / {
-        proxy_pass http://127.0.0.1:$host_port;
+        proxy_pass http://$destination;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;

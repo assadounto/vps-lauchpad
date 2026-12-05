@@ -194,6 +194,20 @@ class TeamAccessTest(unittest.TestCase):
             self.lifecycle("delete", confirmation=self.app + "/development")
             self.assertEqual(self.owner("lifecycle-list")[0]["statuses"], {"production": "active"})
 
+    def test_scale_requires_maintainer_and_current_plan(self):
+        self.grant("deployer")
+        revision = self.member("list")[0]["revision"]
+        with patch.object(server, "scale_environment", return_value={"count": 2}) as scaling:
+            with self.assertRaisesRegex(server.Denied, "Maintainer access"):
+                self.member("scale", target=self.dev, revision=revision, previous=1, count=2)
+            self.grant("maintainer")
+            with self.assertRaisesRegex(server.Denied, "Settings changed"):
+                self.member("scale", target=self.dev, revision="old", previous=1, count=2)
+            scaling.assert_not_called()
+            self.assertEqual(self.member("scale", target=self.dev, revision=revision, previous=1, count=2),
+                             {"count": 2})
+            self.assertEqual(scaling.call_args.args[2:4], ("chris", self.dev))
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)

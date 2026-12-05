@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
 import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
   refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
-import { validMember } from './team-ssh.mjs';
+import { teamCall, validMember } from './team-ssh.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -64,7 +64,7 @@ function githubList(endpoint, filter) {
 
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', access: 'Team access' })[mode]);
+  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', access: 'Team access' })[mode]);
   console.log('  Press Enter to accept the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -188,7 +188,7 @@ async function wizard(mode, showFiles) {
   });
 
   try {
-    if (['deploy', 'info', 'env', 'logs', 'doctor'].includes(mode) && !projects.length) {
+    if (['deploy', 'info', 'env', 'logs', 'doctor', 'scale'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
@@ -307,7 +307,7 @@ async function wizard(mode, showFiles) {
       status('ok', 'Settings synced as ' + project.plan.ssh.user + '.');
     }
 
-    if (['info', 'env', 'logs', 'doctor'].includes(mode)) {
+    if (['info', 'env', 'logs', 'doctor', 'scale'].includes(mode)) {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
       const plan = project.plan;
       section('Environment');
@@ -317,6 +317,34 @@ async function wizard(mode, showFiles) {
       if (mode === 'logs' && !canTeam(plan, env, 'logs')) throw new Error('This environment requires logs access.');
       if (mode === 'env' && !canTeam(plan, env, 'secrets')) throw new Error('This environment requires secrets access.');
       const appEnvPath = '/opt/apps/' + plan.app + '/' + env.name + '/app.env';
+
+      if (mode === 'scale') {
+        if (!plan.ssh.team) throw new Error('Migrate this project to named access before scaling.');
+        const identity = teamCall(plan.vps, plan.ssh, 'whoami');
+        if (!identity.scale) throw new Error('Install the latest VPS helper through access → Set up or upgrade a team server.');
+        const target = plan.app + '-' + env.name;
+        const { replicas } = teamCall(plan.vps, plan.ssh, 'scale-status', { target });
+        if (!replicas.length) throw new Error('Deploy this environment before scaling.');
+        section('Current replicas', env.domain);
+        replicas.forEach((replica, index) => status(replica.healthy ? 'ok' : 'warn',
+          'Replica ' + (index + 1) + ' · VPS loopback ' + replica.port + ' · ' + (replica.healthy ? 'healthy' : 'unhealthy')));
+        if (!canTeam(plan, env, 'edit')) {
+          console.log('Changing the replica count requires Maintainer access.');
+          return;
+        }
+        const mode = await pick('Replica action', ['Change replica count on this VPS', 'Back'], 'Back');
+        if (mode === 'Back') return;
+        const count = Number(await ask('Desired replicas', String(replicas.length), value => /^[1-8]$/.test(value),
+          { hint: 'Choose 1 to 8. Each replica uses additional CPU and memory on this VPS.' }));
+        if (count === replicas.length) return;
+        if (!(await yes('Change to ' + count + ' replicas', 'n',
+          'Replicas share the existing database and Redis. New replicas must pass the health check before they receive traffic.'))) return;
+        console.log('  Updating replicas and checking the proxy. This can take a few minutes.');
+        teamCall(plan.vps, plan.ssh, 'scale', { target, count, previous: replicas.length, revision: plan.teamRevision }, 15 * 60_000);
+        status('ok', count + ' healthy replicas on the VPS.');
+        await checkHttps(env.domain, env.healthPath);
+        return;
+      }
 
       if (mode === 'doctor') {
         section('Readiness check', env.domain + ' · VPS ' + plan.vps);
@@ -1321,21 +1349,21 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
-      '       vps-launchpad info | env | logs | doctor | access\n' +
+      '       vps-launchpad info | env | logs | doctor | scale | access\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'access'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, or access.');
+    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'access'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, or access.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');

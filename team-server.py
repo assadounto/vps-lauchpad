@@ -468,6 +468,7 @@ def revoke_target(target):
         atomic(generation_path(target), secrets.token_hex(16), 0o644)
         for name in ("ci-", "deploy-"):
             (BASE / (name + target)).unlink(missing_ok=True)
+        (BASE / "scaled-targets" / target).unlink(missing_ok=True)
         policy = Path("/etc/sudoers.d")
         for name in ("vps-launchpad-", "vps-launchpad-team-ci-"):
             (policy / (name + target)).unlink(missing_ok=True)
@@ -811,6 +812,53 @@ OWNER_OPS = {"members", "approve", "grant", "ungrant", "revoke-key", "remove", "
              "retire-device", "lifecycle-list", "archive", "restore", "delete"}
 
 
+def replica_status(app, name, repository, health_path):
+    directory = Path("/opt/apps") / app / name
+    compose = directory / "compose.yml"
+    owner = directory / ".launchpad-owner"
+    if not compose.is_file():
+        return {"replicas": []}
+    require(not directory.is_symlink() and not compose.is_symlink() and owner.is_file()
+            and not owner.is_symlink() and owner.read_text().splitlines()[0] == repository,
+            "The running Compose project does not match this saved project.")
+    ports = []
+    app_service = False
+    for line in compose.read_text().splitlines():
+        if re.match(r"^(?:  \S|\S)", line):
+            app_service = bool(re.fullmatch(r"  app(?:_[1-9][0-9]*)?:", line))
+        if app_service and (matched := re.fullmatch(r'      - "127\.0\.0\.1:([0-9]+):[0-9]+"', line)):
+            ports.append(int(matched[1]))
+    require(1 <= len(ports) <= 8 and len(ports) == len(set(ports))
+            and all(port(value, 1024) for value in ports), "Invalid app replica mapping on the VPS.")
+    replicas = []
+    for value in ports:
+        result = subprocess.run(
+            ["curl", "--noproxy", "*", "--silent", "--max-time", "2", "--output", "/dev/null",
+             "--write-out", "%{http_code}", f"http://127.0.0.1:{value}{health_path}"],
+            capture_output=True, text=True
+        )
+        replicas.append({"port": value, "healthy": result.returncode == 0 and result.stdout.startswith("2")})
+    return {"replicas": replicas}
+
+
+def scale_environment(command, env, actor, target, request):
+    wanted, previous = request.get("count"), request.get("previous")
+    require(type(wanted) is int and 1 <= wanted <= 8 and type(previous) is int and 1 <= previous <= 8,
+            "Select a replica count from 1 to 8.")
+    reserved = [str(item["hostPort"]) for path in PROJECTS.glob("*.json")
+                for item in load(path)["environments"]]
+    runtime = bash_env(env.get("healthPath", "/health"))
+    runtime["LAUNCHPAD_RESERVED_PORTS"] = " ".join(reserved)
+    runtime["LAUNCHPAD_PREVIOUS_REPLICAS"] = str(previous)
+    audit(actor, "scale", "started", target=target, fields=[f"{previous} → {wanted}"])
+    result = subprocess.run(["bash", str(ASSETS / "deploy-remote.sh"), *command,
+                             "0" * 40, "", "0", "0", "0", "scale", str(wanted)],
+                            env=runtime, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    audit(actor, "scale", "succeeded" if result.returncode == 0 else f"exit {result.returncode}", target=target)
+    require(result.returncode == 0, "The server could not change the replica count.")
+    return {"count": wanted}
+
+
 def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     operation = request.get("operation")
     target = ci_target or request.get("target")
@@ -825,7 +873,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:
@@ -877,6 +925,16 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
         selected_revision = revision(path)
         env = environment(shared, name)
         require(env is not None, "Unknown environment.")
+        if operation == "scale-status":
+            authorize(member, target, "view")
+            return replica_status(app, name, shared["repository"], env.get("healthPath", "/health"))
+        if operation == "scale":
+            authorize(member, target, "save")
+            require_current(path, request.get("revision"))
+            require((BASE / "team-targets" / target).is_file(), "Migrate this project to named access before scaling.")
+            settings = [app, name, env["domain"], str(env["hostPort"]),
+                        str(env.get("appPort", shared["appPort"])), shared["repository"]]
+            return scale_environment(settings, env, actor, target, request)
         if operation == "save":
             return save_environment(member, actor, target, path, request)
         if operation == "ci-status":

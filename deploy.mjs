@@ -13,6 +13,7 @@ const withPortCheck = script => script.replace('# __LAUNCHPAD_PORT_CHECK__', () 
 const serverHelpers = readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8');
 const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers)
+  .replace('# __LAUNCHPAD_REPLICA_HELPERS__', () => readFileSync(new URL('./deploy-replicas.sh', import.meta.url), 'utf8'))
   .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
 
 const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8'));
