@@ -64,7 +64,7 @@ function section(title, hint) {
 
 async function wizard(mode, showFiles) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs' })[mode]);
+  console.log('\nVPS Launchpad · ' + ({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness' })[mode]);
   console.log('Press Enter to keep the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -188,7 +188,7 @@ async function wizard(mode, showFiles) {
   });
 
   try {
-    if (['deploy', 'info', 'env', 'logs'].includes(mode) && !projects.length) {
+    if (['deploy', 'info', 'env', 'logs', 'doctor'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
@@ -245,7 +245,7 @@ async function wizard(mode, showFiles) {
         console.log('  Starting a new project.');
       }
     }
-    if (['info', 'env', 'logs'].includes(mode)) {
+    if (['info', 'env', 'logs', 'doctor'].includes(mode)) {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
       const plan = project.plan;
       section('Environment');
@@ -253,6 +253,55 @@ async function wizard(mode, showFiles) {
       const choice = await pick('Select environment', labels, labels[1]);
       const env = plan.environments[labels.indexOf(choice)];
       const appEnvPath = '/opt/apps/' + plan.app + '/' + env.name + '/app.env';
+
+      if (mode === 'doctor') {
+        section('Readiness check', env.domain + ' · VPS ' + plan.vps);
+        let blocked = false;
+        const [record] = dnsRecords({ ...plan, environments: [env] });
+        const dns = await inspectDns(record, plan.vps);
+        if (dns.state !== 'verified') {
+          blocked = true;
+          console.log('  ' + (dns.state === 'mismatch' ? 'WARN ' : 'FAIL ') + dns.message);
+          showDns([record]);
+          if (dns.state === 'mismatch') {
+            console.log('  If you deliberately use a DNS proxy, verify its origin before confirming it in deploy.');
+          }
+        } else {
+          console.log('  PASS ' + dns.message);
+        }
+
+        try {
+          const report = manage(plan, env, 'doctor', env.hostPort + '\n');
+          const findings = report.split('\n');
+          if (!findings.length || findings.some(line => !/^(PASS|WARN|FAIL|INFO) /.test(line))) {
+            throw new Error('Unrecognized VPS diagnostic response.');
+          }
+          console.log('  PASS SSH authenticated with the saved deploy key.');
+          for (const finding of findings) {
+            console.log('  ' + finding);
+            if (finding.startsWith('FAIL ')) blocked = true;
+          }
+        } catch {
+          try {
+            const portStatus = manage(plan, env, 'port-check', env.hostPort + '\n');
+            if (!['available', 'occupied'].includes(portStatus)) throw new Error('No VPS port status.');
+            console.log('  PASS SSH authenticated with the saved deploy key.');
+            console.log(portStatus === 'available'
+              ? '  PASS VPS port ' + env.hostPort + ' is available or assigned to this app.'
+              : '  FAIL VPS port ' + env.hostPort + ' is busy. Pick a different port in Setup or Deploy.');
+            console.log('  WARN Update the VPS helper through deploy to enable the full readiness check.');
+          } catch {
+            console.log('  FAIL VPS diagnostics unavailable. Check the saved SSH address, port and key.');
+            console.log('  First deployment or an older helper may need enrollment through deploy.');
+          }
+          blocked = true;
+        }
+
+        console.log(blocked ? 'Readiness not confirmed. Review the findings before deploying.'
+          : 'No blocking issues found. Review any warnings before running vps-launchpad deploy.');
+        if (blocked) process.exitCode = 1;
+        return;
+      }
 
       if (mode === 'info') {
         section('Saved plan');
@@ -984,21 +1033,21 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
-      '       vps-launchpad info | env | logs\n' +
+      '       vps-launchpad info | env | logs | doctor\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
       '  --tls-email=EMAIL --accept-acme-terms  Allow Certbot to request an Nginx certificate.');
   } else {
     const isDemo = args.includes('--demo');
-    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, or logs.');
+    const modes = args.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, or doctor.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');

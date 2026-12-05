@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.13**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.10.14**.
 
 ## Table of contents
 
@@ -60,6 +60,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
 | `vps-launchpad env`                 | Manage runtime and Docker build variables for one environment.                                  |
 | `vps-launchpad deploy`              | Deploy or update the selected environment from its saved branch.                                |
+| `vps-launchpad doctor` | Check DNS, SSH, VPS port, Docker, proxy and environment files before deployment. |
 | `vps-launchpad info`                | Show the saved plan and inspect the VPS when the helper is available.                           |
 | `vps-launchpad logs`                | Read the selected Docker container’s latest logs or follow them live.                           |
 | `vps-launchpad --show-files`        | Run the unsaved preview wizard and print example Compose, environment, and Caddy configuration. |
@@ -235,6 +236,8 @@ Use GitHub’s Actions settings to disable an installed workflow. Turning off a 
 The first SSH connection uses your existing administrator login. OpenSSH may ask for a password or to verify an unfamiliar server fingerprint. Launchpad stores no administrator password. It installs the public deployment key on the VPS and reuses the local private key for later operations. The deploy account uses restricted server helpers and is not added to the Docker group.
 
 ## Troubleshooting
+
+Start with `vps-launchpad doctor`, then select the project and environment. It checks the DNS target and uses the saved SSH key and VPS helper to read current server state. It does not enroll a helper, install software, or start containers. Older helpers may only support the port check until the next deploy refreshes them. A successful report does not replace the public HTTPS check after deployment.
 
 | Symptom                                                   | What to check                                                                                                                                                                                          |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

@@ -23,7 +23,7 @@ esac
 expected=$(printf '%s\n' "$repository" "$domain")
 if [[ -e $directory || -L $directory ]]; then
   if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 1 "$owner") != "$repository" ]] ||
-     { [[ $operation != port-check && $operation != info && $operation != deploy-log ]] &&
+     { [[ $operation != port-check && $operation != info && $operation != deploy-log && $operation != doctor ]] &&
        [[ $(head -n 2 "$owner") != "$expected" ]]; }; then
     echo "VPS deployment settings do not match this saved plan." >&2
     exit 1
@@ -37,6 +37,71 @@ list_names() {
 }
 
 # __LAUNCHPAD_PORT_CHECK__
+
+if [[ $operation == doctor ]]; then
+  IFS= read -r candidate
+  [[ $candidate =~ ^[1-9][0-9]{3,4}$ && $candidate -ge 1024 && $candidate -le 65535 ]] || exit 1
+  if check_vps_port "$candidate"; then
+    printf 'PASS VPS port %s is available or assigned to this app.\n' "$candidate"
+  elif [[ $? == 1 ]]; then
+    printf 'FAIL VPS port %s is busy. Pick a different port in Setup or Deploy.\n' "$candidate"
+  else
+    printf 'FAIL Could not inspect VPS port %s. Check that ss and Docker are usable.\n' "$candidate"
+  fi
+
+  if ! command -v docker >/dev/null; then
+    echo 'WARN Docker is not installed. Deploy can install it on a supported, fresh VPS.'
+  elif ! docker info >/dev/null 2>&1; then
+    echo 'WARN Docker is installed but unavailable. Check its system service before deploying.'
+  elif ! docker compose version >/dev/null 2>&1; then
+    echo 'WARN Docker Compose is not available. Deploy may install it from configured repositories.'
+  else
+    version=$(docker compose version --short 2>/dev/null || true)
+    printf 'PASS Docker is running. Compose version: %s.\n' "${version:-unknown}"
+  fi
+
+  if systemctl is-active --quiet nginx; then
+    if [[ -f /etc/nginx/nginx.conf && -d /etc/nginx/conf.d ]]; then
+      echo 'PASS Host Nginx is active and has a conf.d directory. Deploy validates the route before reloading.'
+    else
+      echo 'WARN Nginx is active, but its standard configuration paths are missing.'
+    fi
+  elif systemctl is-active --quiet caddy; then
+    echo 'PASS Host Caddy is active. Deploy validates the route before reloading.'
+  elif listeners=$(ss -Hltnp '( sport = :80 or sport = :443 )'); then
+    published=''
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+      published=$(docker ps --format '{{.Names}} {{.Image}} {{.Ports}}' || true)
+    fi
+    web_bindings=$(grep -E ':(80|443)->[0-9]+/tcp' <<< "$published" || true)
+    if [[ -n $web_bindings ]] && grep -qi caddy <<< "$web_bindings"; then
+      echo 'WARN Docker Caddy appears to publish a web port. Deploy checks its bind mount and network.'
+    elif [[ -n $listeners || -n $web_bindings ]]; then
+      echo 'FAIL Port 80 or 443 is occupied without a recognized web proxy. Run sudo ss -ltnp on the VPS to identify the listener.'
+    else
+      echo 'INFO Web ports appear free. Deploy can install Caddy on a supported VPS.'
+    fi
+  else
+    echo 'WARN Could not inspect HTTP and HTTPS listeners.'
+  fi
+
+  for source in "$directory/app.env" "$directory/build.env"; do
+    name=$(basename "$source")
+    if [[ -e $source || -L $source || -e $(env_index "$source") ]]; then
+      if env_records "$source" >/dev/null 2>&1; then
+        printf 'PASS %s is readable and its saved records are consistent.\n' "$name"
+      else
+        printf 'FAIL %s cannot be read or its saved records differ. Replace it with vps-launchpad env.\n' "$name"
+      fi
+    else
+      printf 'INFO %s is not configured. Add it with vps-launchpad env if the app requires it.\n' "$name"
+    fi
+  done
+  if [[ -d $directory/.pending ]]; then
+    echo 'WARN A previous deployment ended mid-flight. Deploy will try to recover it before starting a release.'
+  fi
+  exit 0
+fi
 
 if [[ $operation == port-check ]]; then
   IFS= read -r candidate
