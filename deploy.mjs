@@ -23,6 +23,7 @@ export const teamFiles = {
   'manage-remote.sh': manageScript,
   'lifecycle-remote.sh': readFileSync(new URL('./lifecycle-remote.sh', import.meta.url), 'utf8')
     .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers),
+  'team-backup.py': readFileSync(new URL('./team-backup.py', import.meta.url), 'utf8'),
   'team-alerts.py': readFileSync(new URL('./team-alerts.py', import.meta.url), 'utf8'),
   'team-security.py': readFileSync(new URL('./team-security.py', import.meta.url), 'utf8'),
   'team-monitor.py': readFileSync(new URL('./team-monitor.py', import.meta.url), 'utf8'),

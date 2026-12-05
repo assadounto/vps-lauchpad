@@ -48,6 +48,10 @@ SOURCE_USER = "launchpad-deploy"
 class Denied(Exception):
     pass
 
+class DeploymentBusy(Denied):
+    pass
+
+
 
 def require(condition, message):
     if not condition:
@@ -280,7 +284,7 @@ def deployment_lock():
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Denied("A deployment or env change is running. Retry after it finishes.") from None
+            raise DeploymentBusy("A deployment or env change is running. Retry after it finishes.") from None
         yield
 
 
@@ -553,6 +557,7 @@ def change_lifecycle(operation, actor, members, request):
             if operation == "delete":
                 revoke_target(target)
                 remove_alert_scope(target)
+                remove_backup_policy(target)
                 for entry in members.values():
                     entry["grants"].pop(target, None)
                 save(TEAM / "members.json", members)
@@ -904,7 +909,7 @@ def remove_alert_scope(scope):
         save(config_path, config)
         path = TEAM / "alerts-state.json"
         state = load(path, {})
-        for key in ("health", "deploy"):
+        for key in ("health", "deploy", "backup"):
             state.get(key, {}).pop(scope, None)
         if "outbox" in state:
             state["outbox"] = [item for item in state["outbox"] if item["scope"] != scope]
@@ -952,6 +957,175 @@ def handle_alerts(action, request=None, actor=None, fingerprint=None):
             raise Denied(str(error)) from None
 
 
+def backup_config(target):
+    return TEAM / "backup-policies" / (target + ".json")
+
+
+def backup_state(target):
+    return TEAM / "backup-jobs" / (target + ".json")
+
+
+def backup_environment(target):
+    app, name = split_target(target)
+    plan = load(plan_path(app))
+    env = environment(plan, name) if plan else None
+    require(env is not None, "Unknown backup environment.")
+    return plan, env, Path("/opt/apps") / app / name
+
+
+def remove_backup_policy(target):
+    with lock("backups"):
+        backup_config(target).unlink(missing_ok=True)
+        file = backup_state(target)
+        state = load(file, {})
+        if state.get("job", {}).get("status") == "queued":
+            state.pop("job", None)
+            save(file, state)
+
+
+def backup_operation(action, request, actor, fingerprint):
+    with lock("team"):
+        require_owner_key(actor, fingerprint, "to manage encrypted backups")
+    backup = diagnostic_asset("backup")
+    target = request.get("target")
+    try:
+        if action == "deps":
+            destination = request.get("destination")
+            require(destination in {"local", "s3", "both"}, "Choose a valid backup destination.")
+            tools = backup.install_tools(destination) if request.get("install") is True else backup.missing_tools(destination)
+            return {"tools": tools}
+        split_target(target)
+        if action != "status":
+            require_active(target)
+            _, _, directory = backup_environment(target)
+        config_path, state_path = backup_config(target), backup_state(target)
+        if action == "status":
+            with lock("backups"):
+                state = load(state_path, {})
+                try:
+                    _, _, deployed = backup_environment(target)
+                    ready = (deployed / "compose.yml").is_file() and not lifecycle_state(target)
+                except Denied:
+                    ready = False
+                return {"settings": backup.public_settings(load(config_path)), "deployed": ready, **state}
+        if action == "configure":
+            previous = load(config_path)
+            settings = backup.validate(request, previous)
+            require(not backup.missing_tools(settings["destination"]), "Install the backup tools before continuing.")
+            location = STATE / "backups"
+            location.mkdir(mode=0o700, parents=True, exist_ok=True)
+            verification = backup.verify_destination(settings, location)
+            backup.install_timer(atomic)
+            with lock("backups"):
+                require_active(target)
+                backup_environment(target)
+                state = load(state_path, {})
+                require(state.get("job", {}).get("status") not in {"queued", "running"}, "Wait for the active backup before changing settings.")
+                schedule = [settings.get("time"), settings.get("zone")]
+                if not previous or schedule != [previous.get("time"), previous.get("zone")]:
+                    state["lastSlot"] = backup.due_slot(settings, datetime.now(timezone.utc))
+                save(config_path, settings)
+                save(state_path, state)
+            audit(actor, "backup-settings", "saved", target=target)
+            return {"verified": verification}
+        with lock("backups"):
+            require_active(target)
+            settings = load(config_path)
+            require(settings is not None, "Configure backups for this environment first.")
+            state = load(state_path, {})
+            require(state.get("job", {}).get("status") not in {"queued", "running"}, "A backup is already queued or running.")
+            job = {"status": "queued", "requested": backup.stamp(), "actor": actor}
+            if action == "retry":
+                entry = state.get("history", [None])[0] if state.get("history") else None
+                require(entry and entry.get("status") == "upload-failed" and settings["destination"] != "local",
+                        "No failed upload is available to retry.")
+                job["archive"] = entry
+            else:
+                require((directory / "compose.yml").is_file(), "Deploy this environment before running a backup.")
+            state["job"] = job
+            save(state_path, state)
+        backup.systemctl("start", "--no-block", backup.SERVICE)
+        return {"status": "queued"}
+    except backup.BackupError as error:
+        raise Denied(str(error)) from None
+
+
+def backup_tick():
+    backup = diagnostic_asset("backup")
+    root = STATE / "backups"
+    pending = []
+    now = datetime.now(timezone.utc)
+    for path in sorted((TEAM / "backup-policies").glob("*.json")):
+        target = path.stem
+        try:
+            require_active(target)
+            plan, env, directory = backup_environment(target)
+        except Denied:
+            continue
+        with lock("backups"):
+            state = load(backup_state(target), {})
+            config = load(path)
+            if config is None:
+                continue
+            job = state.get("job", {})
+            if job.get("status") in {"queued", "running"}:
+                pending.append((0, job.get("requested", ""), target, plan, env, directory))
+                continue
+            slot = backup.due_slot(config, now)
+            if slot and slot != state.get("lastSlot") and (directory / "compose.yml").is_file():
+                state["lastSlot"] = slot
+                state["job"] = {"status": "queued", "requested": backup.stamp(), "actor": "backup-timer"}
+                save(backup_state(target), state)
+                pending.append((1, slot, target, plan, env, directory))
+    for _, _, target, plan, env, directory in sorted(pending):
+        file = backup_state(target)
+        with lock("backups"):
+            config = load(backup_config(target))
+            state = load(file, {})
+            job = state.get("job", {})
+            if not config or job.get("status") not in {"queued", "running"}:
+                continue
+            job["status"] = "running"
+            save(file, state)
+        entry = job.get("archive")
+        try:
+            require_active(target)
+            if entry is None:
+                entry = backup.prepare(target, plan, env, config, directory, root, deployment_lock)
+                job["archive"] = entry
+                save(file, state)
+            backup.finish_copy(entry, target, config, root)
+            entry.update(status="verified", time=backup.stamp())
+            entry.pop("error", None)
+            if config["destination"] == "s3":
+                entry["local"] = False
+        except DeploymentBusy:
+            job["status"] = "queued"
+            save(file, state)
+            return 0
+        except (Denied, backup.BackupError, OSError, ValueError) as error:
+            first = entry is None
+            entry = entry or {}
+            entry.update(status="failed" if first else "upload-failed", time=backup.stamp(),
+                         error=str(error) if isinstance(error, (Denied, backup.BackupError)) else "The backup could not read or write a required file.")
+            if not first:
+                entry["local"] = True
+        status = entry["status"]
+        history = state.get("history", [])
+        if entry.get("name"):
+            history = [row for row in history if row.get("name") != entry["name"]]
+        state["history"] = [entry, *history[:29]]
+        state["job"] = {"status": status, "completed": entry["time"]}
+        save(file, state)
+        audit(job["actor"], "backup", "succeeded" if status == "verified" else "failed",
+              target=target, commit=entry.get("commit"))
+        if status == "verified" and entry.get("local") is False:
+            backup.valid_backup_path(entry, target, root).unlink(missing_ok=True)
+        # Process one job per tick. This keeps the service timeout per backup.
+        return 0
+    return 0
+
+
 def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     if request.get("operation") == "monitor" and not ci_target:
         return monitor_server(actor, fingerprint, request.get("storage") is True)
@@ -963,6 +1137,10 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
         require(action in {"status", "setup", "pause", "resume", "test", "pair-start", "pair-read", "pair-approve",
                            "subscribe", "unsubscribe", "forget", "watch-add", "watch-remove"}, "Unknown alerts operation.")
         return handle_alerts(action, request, actor, fingerprint)
+    if not ci_target and operation.startswith("backup-"):
+        action = operation.removeprefix("backup-")
+        require(action in {"status", "deps", "configure", "run", "retry"}, "Unknown backup operation.")
+        return backup_operation(action, request, actor, fingerprint)
     target = ci_target or request.get("target")
     with lock("team"), lock("projects"):
         if ci_target:
@@ -975,7 +1153,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1, "backup": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:
@@ -1065,6 +1243,9 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
 def main():
     os.umask(0o077)
     require(os.geteuid() == 0, "Launchpad team helper must run as root.")
+    if sys.argv[1:] == ["backup-tick"]:
+        require(not os.environ.get("SUDO_USER"), "Reserved for the local backup worker.")
+        return backup_tick()
     if sys.argv[1:] == ["alerts-tick"]:
         require(not os.environ.get("SUDO_USER"), "Reserved for the local alerts timer.")
         return handle_alerts("tick")

@@ -19,6 +19,7 @@ import { teamCall, validMember } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
 import { securityMenu } from './security.mjs';
 import { alertsMenu } from './alerts.mjs';
+import { backupsMenu } from './backup.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -65,9 +66,9 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-async function wizard(mode, showFiles, securityOnly, alertsTask) {
+async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
-  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', monitor: 'Live VPS monitor', alerts: 'VPS alerts', access: 'Team access' })[mode]);
+  banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', monitor: 'Live VPS monitor', alerts: 'VPS alerts', backup: 'Encrypted backups', access: 'Team access' })[mode]);
   console.log('  Press Enter to accept the value shown in brackets.');
   let hideInput = false;
   const terminal = new Writable({
@@ -197,7 +198,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask) {
       if (choice === 'Back') return;
       if (choice === 'Server security check') return await securityMenu(pick);
     }
-    if (['deploy', 'info', 'env', 'logs', 'doctor', 'scale'].includes(mode) && !projects.length) {
+    if (['deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'backup'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
@@ -318,7 +319,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask) {
       status('ok', 'Settings synced as ' + project.plan.ssh.user + '.');
     }
 
-    if (['info', 'env', 'logs', 'doctor', 'scale'].includes(mode)) {
+    if (['info', 'env', 'logs', 'doctor', 'scale', 'backup'].includes(mode)) {
       if (!project.ready) throw new Error('Finish configuring this project with vps-launchpad setup first.');
       const plan = project.plan;
       section('Environment');
@@ -329,6 +330,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask) {
       if (mode === 'env' && !canTeam(plan, env, 'secrets')) throw new Error('This environment requires secrets access.');
       const appEnvPath = '/opt/apps/' + plan.app + '/' + env.name + '/app.env';
 
+      if (mode === 'backup') return await backupsMenu({ plan, env, ask, pick, secret, yes, task: backupTask });
       if (mode === 'scale') {
         if (!plan.ssh.team) throw new Error('Migrate this project to named access before scaling.');
         const identity = teamCall(plan.vps, plan.ssh, 'whoami');
@@ -682,9 +684,13 @@ async function wizard(mode, showFiles, securityOnly, alertsTask) {
         const canEdit = canTeam(plan, env, 'edit');
         const canActions = canTeam(plan, env, 'actions');
         const menu = ['Verify DNS', ...(canEdit ? ['Branch', 'Domain', 'Ports', 'Services', 'Health check path'] : []),
-          ...(canActions ? ['GitHub Actions'] : []), 'Back'];
+          ...(canActions ? ['GitHub Actions'] : []), ...(owner ? ['Backups'] : []), 'Back'];
         const action = await pick('Change', menu, 'Back');
         if (action === 'Back') continue;
+        if (action === 'Backups') {
+          await backupsMenu({ plan, env, ask, pick, secret, yes, task: 'configure' });
+          continue;
+        }
         if (action === 'Verify DNS') {
           await reviewDns(plan, [env]);
           continue;
@@ -1061,6 +1067,14 @@ async function wizard(mode, showFiles, securityOnly, alertsTask) {
     const plan = project.plan;
     showPlan(plan, showFiles);
     if (mode === 'setup') {
+      if (plan.ssh.team && await yes('Configure encrypted backups now', 'n')) {
+        const labels = plan.environments.map(env => env.name + ' · ' + env.domain);
+        const selected = await pick('Backup environment', [...labels, 'Back'], labels[0]);
+        if (selected !== 'Back') {
+          await backupsMenu({ plan, env: plan.environments[labels.indexOf(selected)],
+            ask, pick, secret, yes, task: 'configure' });
+        }
+      }
       for (const env of plan.environments) {
         if (!env.actions || project.actions?.[env.name]) continue;
         if (project.releases?.[env.name]?.status === 'live') {
@@ -1360,7 +1374,7 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--security', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'access', '--accept-acme-terms', ...(args[0] === 'alerts' ? ['test', 'status'] : [])].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--security', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'backup', 'access', '--accept-acme-terms', ...(args[0] === 'alerts' ? ['test', 'status'] : []), ...(args[0] === 'backup' ? ['configure', 'run', 'retry', 'status'] : [])].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
@@ -1368,6 +1382,7 @@ try {
       '       vps-launchpad deploy [--show-files]\n' +
       '       vps-launchpad info | env | logs | doctor | scale | monitor | access\n' +
       '       vps-launchpad alerts [setup | test | status]\n' +
+      '       vps-launchpad backup [configure | run | status | retry]\n' +
       '       vps-launchpad doctor --security\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
@@ -1376,9 +1391,11 @@ try {
   } else {
     const isDemo = args.includes('--demo');
     const alertsTask = args[0] === 'alerts' ? args[1] : undefined;
-    const parsed = ['setup', 'test', 'status'].includes(alertsTask) ? [args[0], ...args.slice(2)] : args;
-    const modes = parsed.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'access'].includes(arg));
-    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, monitor, alerts, or access.');
+    const backupTask = args[0] === 'backup' ? args[1] : undefined;
+    const parsed = ['setup', 'test', 'status'].includes(alertsTask) || ['configure', 'run', 'retry', 'status'].includes(backupTask)
+      ? [args[0], ...args.slice(2)] : args;
+    const modes = parsed.filter(arg => ['setup', 'deploy', '--deploy', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'alerts', 'backup', 'access'].includes(arg));
+    if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, monitor, alerts, backup, or access.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
     const securityOnly = args.includes('--security');
@@ -1388,7 +1405,7 @@ try {
       showDns(dnsRecords(demo));
       showPlan(demo, showFiles);
     } else {
-      await wizard(mode, showFiles, securityOnly, alertsTask);
+      await wizard(mode, showFiles, securityOnly, alertsTask, backupTask);
     }
   }
 } catch (error) {

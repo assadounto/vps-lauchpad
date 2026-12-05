@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.17.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.18.0**.
 
 ## Table of contents
 
@@ -27,6 +27,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 19. [Monitor VPS resources](#monitor-vps-resources)
 20. [Check VPS security](#check-vps-security)
 21. [Configure Telegram alerts](#configure-telegram-alerts)
+22. [Configure encrypted backups](#configure-encrypted-backups)
 
 ## Requirements
 
@@ -65,6 +66,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `vps-launchpad login`               | Connect or reuse GitHub CLI authentication.                                                     |
 | `vps-launchpad setup`               | Create, resume, or edit a saved deployment plan.                                                |
+| `vps-launchpad backup`              | Configure, enqueue, and inspect encrypted local and S3-compatible backups.                    |
 | `vps-launchpad alerts`              | Set up Telegram alerts, approve chats, and manage background health checks.                    |
 | `vps-launchpad monitor`             | Inspect a saved VPS or watch its resources refresh live.                                         |
 | `vps-launchpad scale`               | Inspect app replicas and change their count on the current VPS.                                  |
@@ -390,3 +392,19 @@ Use `vps-launchpad alerts` to subscribe an approved chat to more scopes, remove 
 | Deployments | On a recorded failed CLI or GitHub Actions deployment for a subscribed environment. A later successful deploy closes the alert. |
 
 For uptime alerts when the app VPS goes completely offline, configure **Add external uptime watch** on a **different running VPS** and subscribe a chat to that watch. Enter the app's public HTTPS health URL. A watch on the app server itself needs that server to be online to notify you. No inbound Telegram webhook or port is required.
+
+
+## Configure encrypted backups
+
+Upgrade the VPS helper once under `access` → **Set up or upgrade a team server**. As the Server Owner, open a project environment in `setup` → **Backups**, or run `vps-launchpad backup configure`. Configure an existing private AWS S3 bucket or S3-compatible endpoint, or choose VPS-only storage. The tool can install `age` and, for uploads, the AWS CLI on supported Debian or Ubuntu VPSs after you approve it.
+
+1. Choose the backup mode and destination. A daily schedule uses the selected IANA timezone, such as `Africa/Accra`.
+2. Paste a public `age1…` recipient or generate an identity file on your laptop using the local `age-keygen` command. Keep the private recovery key in secure storage outside the VPS. Archives are encrypted before they are published locally or uploaded.
+3. For S3, supply the bucket, prefix, signing region, optional HTTPS endpoint, and scoped access and secret keys. Launchpad accepts the keys through hidden prompts and keeps them in its root-only server settings. The credentials need permission to upload and read objects within the chosen prefix. The test puts a small encrypted object under `.checks/` in that prefix and checks its size and hash metadata. Use a bucket lifecycle rule to expire these test objects or set retention.
+4. Run `vps-launchpad backup run` to queue a snapshot. The VPS worker processes manual and scheduled jobs in the background. Use `vps-launchpad backup status` to see captured data, local paths, S3 paths, and any errors.
+
+Backups contain the deployed commit, a Launchpad project manifest, env files, a logical dump of managed PostgreSQL, and an RDB snapshot of managed Redis when those services are running. External databases and unrelated volumes are outside the snapshot. PostgreSQL and Redis are captured separately, so their data does not represent an atomic point in time across both services. The worker holds the deployment lock during snapshot capture and releases it before encryption and upload.
+
+Encrypted local copies live under `/var/lib/vps-launchpad/backups/<app>-<environment>/`. With S3-only storage, the VPS keeps a temporary encrypted copy until upload verification succeeds. A failed upload keeps that copy and appears in `backup status`. Fix the destination and run `vps-launchpad backup retry` to upload the same archive. A subscribed Telegram environment can report backup failures and recovery. The existing backup-before-deletion option is separate.
+
+The guided restore command is still pending. You need the original age identity to decrypt an archive independently. Keep a recovery key and storage credentials available outside the VPS, and verify restoration before relying on a backup for disaster recovery.

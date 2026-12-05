@@ -234,6 +234,37 @@ class TeamAccessTest(unittest.TestCase):
                 self.member("alerts-status")
             alerts.assert_not_called()
 
+    def test_backup_is_owner_only_and_failed_s3_upload_is_retryable(self):
+        self.grant("maintainer", extras=["secrets"])
+        with self.assertRaisesRegex(server.Denied, "Server Owner"):
+            self.member("backup-status", target=self.dev)
+        server.STATE.mkdir(exist_ok=True)
+        root = server.STATE / "backups"
+        destination = root / self.dev / "backup.tar.gz.age"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"encrypted archive fixture")
+        state_file = server.backup_state(self.dev)
+        server.save(server.backup_config(self.dev), {"destination": "s3", "mode": "manual",
+                                                    "s3": {"access": "private", "secret": "secret"}})
+        server.save(state_file, {"job": {"status": "queued", "actor": "rich", "requested": "now"}})
+        snapshot = {"path": str(destination), "name": destination.name, "sha256": "deadbeef"}
+        backup = server.diagnostic_asset("backup")
+        directory = destination.parent
+        with patch.object(server, "backup_environment", return_value=(self.plan, self.plan["environments"][1], directory)), patch.object(
+                server, "diagnostic_asset", return_value=backup), patch.object(backup, "prepare", return_value=snapshot) as prepare, patch.object(
+                backup, "finish_copy", side_effect=backup.BackupError("S3 upload failed.")) as upload, patch.object(backup, "systemctl"):
+            server.backup_tick()
+            state = server.load(state_file)
+            self.assertEqual(state["job"]["status"], "upload-failed")
+            self.assertTrue(destination.is_file())
+            self.assertNotIn("secret", json.dumps(self.owner("backup-status", target=self.dev)))
+            self.owner("backup-retry", target=self.dev)
+            upload.side_effect = lambda entry, *args: entry.update(remote="s3://backup/example")
+            server.backup_tick()
+            self.assertEqual(prepare.call_count, 1)
+            self.assertFalse(destination.exists())
+            self.assertEqual(server.load(state_file)["history"][0]["remote"], "s3://backup/example")
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -471,10 +502,65 @@ class AlertsTest(unittest.TestCase):
             file = Path(tmp) / "audit.jsonl"
             file.write_text("".join(json.dumps({"operation": "deploy", "target": self.scope, "result": outcome}) + "\n"
                                     for outcome in ("started", "exit 42", "exit 1", "exit 1", "succeeded")))
-            self.alerts.recorded_deployments(self.config, self.state, self.scopes, file)
-            self.alerts.recorded_deployments(self.config, self.state, self.scopes, file)
+            self.alerts.recorded_jobs(self.config, self.state, self.scopes, file)
+            self.alerts.recorded_jobs(self.config, self.state, self.scopes, file)
         self.assertEqual([item["message"] for item in self.state["outbox"]],
                          ["Deployment failed · " + self.scope, "Deployment recovered · " + self.scope])
+
+
+
+class BackupTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.backup = server.diagnostic_asset("backup")
+
+    def test_daily_schedule_uses_selected_timezone(self):
+        from datetime import datetime, timezone
+        eastern = {"mode": "daily", "zone": "America/New_York", "time": "02:00"}
+        self.assertIsNone(self.backup.due_slot(eastern, datetime(2026, 12, 5, 6, tzinfo=timezone.utc)))
+        self.assertEqual(self.backup.due_slot(eastern, datetime(2026, 12, 5, 7, tzinfo=timezone.utc)), "2026-12-05")
+
+    def test_s3_verification_checks_uploaded_size_and_hash_and_hides_credentials_from_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "backup.age"
+            source.write_bytes(b"encrypted fixture")
+            settings = {"bucket": "archive-private", "prefix": "app/production", "access": "private-access",
+                        "secret": "private-secret", "region": "auto", "endpoint": "https://s3.example.com"}
+            digest = self.backup.filesum(source)
+            response = json.dumps({"ContentLength": source.stat().st_size, "Metadata": {"launchpad-sha256": digest}})
+            with patch.object(self.backup, "execute", side_effect=[b"", response]) as aws:
+                uri = self.backup.upload(settings, source, "backup.age", digest)
+                self.assertEqual(uri, "s3://archive-private/app/production/backup.age")
+                self.assertNotIn("private-secret", repr(aws.call_args_list[0].args))
+                self.assertEqual(aws.call_args_list[0].kwargs["env"]["AWS_SECRET_ACCESS_KEY"], "private-secret")
+            with patch.object(self.backup, "execute", side_effect=[b"", '{"ContentLength":0}']):
+                with self.assertRaisesRegex(self.backup.BackupError, "metadata did not match"):
+                    self.backup.upload(settings, source, "backup.age", digest)
+
+    def test_snapshot_captures_the_deployed_commit_and_managed_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "app"
+            directory.mkdir()
+            work = root / "snapshot"
+            work.mkdir()
+            (directory / ".launchpad-owner").write_text("owner/example\napi.example.com\n13001\n")
+            (directory / "app.env").write_text("SECRET=fixture\n")
+            (directory / ".app.env.launchpad-values").write_text("parsed env fixture")
+            (directory / "compose.yml").write_text(
+                "services:\n  app:\n    image: example-development:" + "a" * 40 + "-local\n"
+                '    ports:\n      - "127.0.0.1:13001:3000"\n  db:\n    image: postgres\n  redis:\n    image: redis\n')
+            def capture(args, message, **kwargs):
+                kwargs["output"].write(b"PGDMPfixture" if "pg_dump" in " ".join(args) else b"REDISfixture")
+            with patch.object(self.backup, "execute", side_effect=capture), patch.object(
+                    self.backup, "available_bytes", return_value=3 * 1024 ** 3):
+                snapshot = self.backup.capture(work, "example-development", {"app": "example", "repository": "owner/example"},
+                                              {"name": "development"}, directory, root)
+            self.assertEqual(snapshot, {"commit": "a" * 40, "data": ["db", "redis"]})
+            self.assertIn("postgres.dump", {path.name for path in work.iterdir()})
+            self.assertIn("redis.rdb", {path.name for path in work.iterdir()})
+            self.assertTrue((work / ".app.env.launchpad-values").is_file())
+            self.assertEqual(json.loads((work / "manifest.json").read_text())["environment"]["appPort"], 3000)
 
 
 if __name__ == "__main__":

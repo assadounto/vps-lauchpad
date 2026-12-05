@@ -178,7 +178,7 @@ def status(config, state, scopes):
             "scopes": scopes, "chats": config["chats"], "watches": config["watches"],
             "lastCheck": state.get("lastCheck"), "pending": len(state.get("outbox", [])),
             "incidents": sum(bool(state[key].get(name, {}).get("active"))
-                             for key in ("health", "disk", "deploy") for name in state.get(key, {})),
+                             for key in ("health", "disk", "deploy", "backup") for name in state.get(key, {})),
             "deliveryIssue": state.get("deliveryIssue")}
 
 
@@ -306,7 +306,7 @@ def transition(config, state, category, key, scope, bad, message, recovery, thre
         enqueue(config, state, scope, message)
 
 
-def recorded_deployments(config, state, scopes, path):
+def recorded_jobs(config, state, scopes, path):
     if not path.is_file():
         return
     with path.open("rb") as file:
@@ -322,7 +322,13 @@ def recorded_deployments(config, state, scopes, path):
         except ValueError:
             continue
         target, result = row.get("target"), row.get("result", "")
-        if row.get("operation") != "deploy" or target not in scopes or not subscriptions(config, target):
+        operation = row.get("operation")
+        if operation not in {"deploy", "backup"} or target not in scopes or not subscriptions(config, target):
+            continue
+        if operation == "backup":
+            if result in {"failed", "succeeded"}:
+                transition(config, state, "backup", target, target, result == "failed",
+                           "Backup failed · " + target, "Backup recovered · " + target)
             continue
         if result == "succeeded" or (re.fullmatch(r"exit [0-9]+", result) and result != "exit 42"):
             commit = row.get("commit", "")
@@ -410,7 +416,7 @@ def tick(config, state, environments, state_path, audit_file, persist):
             transition(config, state, "disk", path, "host", used >= (80 if active else 85),
                        f"Disk usage is {used:.0f}% · {path}", f"Disk usage recovered to {used:.0f}% · {path}",
                        minimum_seconds=300, now=now)
-    recorded_deployments(config, state, environments, audit_file)
+    recorded_jobs(config, state, environments, audit_file)
     state["lastCheck"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     state["outbox"] = [item for item in state["outbox"][-300:] if item["chats"]]
     persist()
