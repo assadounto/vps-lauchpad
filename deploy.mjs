@@ -14,8 +14,8 @@ const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', im
 
 const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8'));
 
-export function enrollManagement(plan, env, ciPublicKey) {
-  return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript, ciPublicKey);
+export function enrollManagement(plan, env, ciPublicKey, adminSocket) {
+  return prepareSsh(plan, env, plan.ssh, remoteScript, manageScript, ciPublicKey, adminSocket);
 }
 
 export function manage(plan, env, operation, payload = '', args = savedSshArgs(plan, env)) {

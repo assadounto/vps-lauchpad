@@ -39,7 +39,7 @@ export function savedSshArgs(plan, env) {
     ...sshArgs(plan.vps, port, user), plan.app + '-' + env.name];
 }
 
-export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicKey) {
+export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicKey, adminSocket) {
   const identity = keyFor(plan.vps, ssh.port);
   const project = plan.app + '-' + env.name;
   const settings = [plan.app, env.name, env.domain, env.hostPort, env.appPort ?? plan.appPort, plan.repository].map(quote).join(' ');
@@ -66,15 +66,15 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicK
     const helper = '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
       + 'IFS= read -r request\n'
       + 'if [[ $request == ' + quote('probe ' + version) + ' ]]; then printf "launchpad-ready\\n"; exit 0; fi\n'
-      + 'case "$request" in info|env-format|env-list|env-view|env-merge|env-remove|env-replace|env-source|build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace|build-env-source|deploy-log|logs-list|logs-read|port-check|doctor) exec bash -c '
+      + 'case "$request" in info|env-format|env-list|env-view|env-merge|env-remove|env-replace|env-source|build-env-list|build-env-view|build-env-merge|build-env-remove|build-env-replace|build-env-source|deploy-log|logs-list|logs-read|port-check|doctor|plan-read) exec bash -c '
       + quote(manageScript) + ' launchpad-manage ' + settings + ' "$request";; esac\n'
       + '[[ $request =~ ^[0-9a-f]{40}$ ]] || exit 1\n'
       + 'read -r tls_email\n'
       + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'
       + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email" ' + serviceFlags + '\n';
-    const command = (ssh.user === 'root' ? '' : 'sudo -- ') + 'bash -c '
+    const command = (ssh.user === 'root' ? '' : adminSocket ? 'sudo -n -- ' : 'sudo -- ') + 'bash -c '
       + [enrollScript, 'launchpad-enroll', project, publicKey, helper, ciPublicKey ?? ''].map(quote).join(' ');
-    const result = spawnSync('ssh', ['-tt', ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });
+    const result = spawnSync('ssh', ['-tt', ...(adminSocket ? ['-S', adminSocket, '-o', 'BatchMode=yes'] : []), ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });
     if (result.status !== 0) throw new Error('VPS SSH enrollment failed. Check the saved administrator login and retry.');
     if (!probe()) throw new Error('The server did not accept the new deploy key. Check the SSH service and its authorized-key settings.');
   }

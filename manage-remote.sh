@@ -20,6 +20,12 @@ case "$operation" in
 esac
 
 [[ $app =~ ^[a-z0-9][a-z0-9-]{0,39}$ && $environment =~ ^(production|development)$ ]] || exit 1
+if [[ $operation == plan-read ]]; then
+  shared="/var/lib/vps-launchpad/projects/$app.json"
+  [[ -f $shared && ! -L $shared ]] || exit 1
+  cat -- "$shared"
+  exit 0
+fi
 expected=$(printf '%s\n' "$repository" "$domain")
 if [[ -e $directory || -L $directory ]]; then
   if [[ -L $directory || ! -f $owner || -L $owner || $(head -n 1 "$owner") != "$repository" ]] ||

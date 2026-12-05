@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import { enableActions } from './actions.mjs';
 import { checkDns, dnsRecords, isHostname, normalizeHostname, showDns, inspectDns } from './dns.mjs';
 import { checkHttps, deploy, isTlsEmail, enrollManagement, manage, showLogs } from './deploy.mjs';
+import { applySharedPlan, planRevision, readSharedPlan, sharedPlan, withServerAdmin } from './server-projects.mjs';
 import { deleteProject, listProjects, saveProject } from './projects.mjs';
 import { readFileSync, statSync } from 'node:fs';
 import { Writable } from 'node:stream';
@@ -192,6 +193,19 @@ async function wizard(mode, showFiles) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
 
+    async function adminSession(vps, ssh, action) {
+      prompt.close();
+      try {
+        return await withServerAdmin(vps, ssh, async (run, socket) => {
+          prompt = openPrompt();
+          return action(run, socket);
+        });
+      } finally {
+        prompt.close();
+        prompt = openPrompt();
+      }
+    }
+
     async function removeSavedProject(item) {
       const name = item.plan?.app ?? item.answers.app ?? item.answers.repository ?? 'this project';
       if (await yes('Delete the saved project ' + name, 'n',
@@ -202,11 +216,47 @@ async function wizard(mode, showFiles) {
     }
 
     let project = { answers: {}, releases: {} };
-    if (mode !== 'preview' && projects.length) {
+    if (mode === 'setup' || (mode !== 'preview' && projects.length)) {
       section('Saved projects');
       const remove = 'Delete a saved project';
-      const choices = mode === 'setup' ? [...plans, 'Set up a new project', remove] : plans;
+      const connect = 'Connect to an existing Launchpad server';
+      const choices = mode === 'setup'
+        ? [...plans, 'Set up a new project', connect, ...(plans.length ? [remove] : [])] : plans;
       const selected = await pick(mode === 'setup' ? 'Open a saved project or start a new one' : 'Select project', choices, plans[0]);
+      if (selected === connect) {
+        const vps = normalizeHostname(await ask('VPS address', '', value => isIP(value) || isHostname(value)));
+        const user = await ask('VPS administrator', 'root', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
+        const sshPort = Number(await ask('SSH port', '22',
+          value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535));
+        await adminSession(vps, { user, port: sshPort }, async (run, socket) => {
+          const ssh = { user, port: sshPort };
+          const entries = run('list').split('\n').filter(Boolean).map(line => {
+            const raw = Buffer.from(line, 'base64').toString('utf8');
+            return { raw, plan: readSharedPlan(raw, vps, ssh) };
+          });
+          if (!entries.length) {
+            console.log('No published projects. On the original machine, open setup and choose Publish shared settings to VPS.');
+            return;
+          }
+          const names = entries.map(({ plan }) => plan.app + ' · ' + plan.repository);
+          const choice = await pick('Project to sync', [...names, 'Back'], 'Back');
+          if (choice === 'Back') return;
+          const entry = entries[names.indexOf(choice)];
+          const local = projects.find(item => item.plan?.vps === vps && Number(item.plan?.ssh?.port) === sshPort
+            && item.plan?.app === entry.plan.app);
+          if (local && local.plan.repository !== entry.plan.repository) {
+            throw new Error('The matching local app name belongs to a different repository. Keep its plan and choose another project.');
+          }
+          if (local && !(await yes('Replace the local settings with the VPS copy', 'n'))) return;
+          project = local ?? { answers: {}, releases: {} };
+          applySharedPlan(project, entry.raw, vps, ssh);
+          if (!local?.actions) project.shared.imported = true;
+          saveProject(project);
+          for (const env of project.plan.environments) enrollManagement(project.plan, env, undefined, socket);
+          console.log('Project synced and this machine enrolled. Run vps-launchpad deploy.');
+        });
+        return;
+      }
       if (selected === remove) {
         const target = await pick('Project to delete', [...plans, 'Cancel'], 'Cancel');
         if (target === 'Cancel') return;
@@ -438,6 +488,57 @@ async function wizard(mode, showFiles) {
     }
     const save = () => { if (mode !== 'preview') saveProject(project); };
 
+    async function publishProject() {
+      const current = project.plan;
+      await adminSession(current.vps, current.ssh, async (run, socket) => {
+        const proposed = readSharedPlan(JSON.stringify(sharedPlan(current)), current.vps, current.ssh);
+        proposed.tlsEmails = current.tlsEmails;
+        const actual = run('inspect', current.app).split('\n').filter(Boolean);
+        section('Review shared settings', current.repository + ' · ' + current.vps);
+        for (const entry of actual) {
+          const [name, repository, hostname, mapping] = entry.split('\t');
+          const env = proposed.environments.find(item => item.name === name);
+          if (repository !== current.repository) throw new Error('That app name is registered to another repository.');
+          if (!env || !mapping) continue;
+          const [hostPort, appPort] = mapping.split(':').map(Number);
+          if (!hostPort || !appPort) continue;
+          if (hostname === env.domain && hostPort === env.hostPort && appPort === env.appPort) continue;
+          console.log('  ' + name + ' on VPS: ' + hostname + ' · ' + mapping);
+          console.log('  ' + name + ' in plan: ' + env.domain + ' · ' + env.hostPort + ':' + env.appPort);
+          if (await yes('Adopt the live hostname and ports for ' + name, 'n',
+            'Choose No to publish the saved values as settings for a future deployment.')) {
+            const before = env.domain;
+            env.domain = hostname;
+            env.hostPort = hostPort;
+            env.appPort = appPort;
+            for (const other of proposed.environments) {
+              if (other.dnsAlias === before) other.dnsAlias = hostname;
+            }
+          }
+        }
+        const raw = JSON.stringify(sharedPlan(proposed));
+        readSharedPlan(raw, current.vps, current.ssh);
+        if (!project.shared) {
+          const seen = run('list').split('\n').filter(Boolean).map(line => JSON.parse(Buffer.from(line, 'base64').toString('utf8')));
+          if (seen.some(item => item.app === current.app)) {
+            throw new Error('This project is already shared. Connect to the existing server and sync it before publishing edits.');
+          }
+        }
+        for (const env of proposed.environments) {
+          console.log('  ' + env.name + ' · ' + env.branch + ' · ' + env.domain + ' · VPS ' + env.hostPort + ' → app ' + env.appPort);
+        }
+        if (!(await yes('Save these project settings to the VPS', 'n',
+          'This shares the plan with server administrators. It does not restart the app.'))) return;
+        run('publish', current.app, project.shared?.revision ?? 'none', Buffer.from(raw).toString('base64'), current.repository);
+        applySharedPlan(project, raw, current.vps, current.ssh);
+        save();
+        console.log('Shared project settings saved on the VPS.');
+        for (const env of project.plan.environments) {
+          enrollManagement(project.plan, env, undefined, socket);
+        }
+      });
+    }
+
     function actionsSignature(plan, env) {
       return JSON.stringify([plan.repository, plan.app, plan.vps, plan.ssh.port, env.branch, env.domain, env.hostPort]);
     }
@@ -467,7 +568,7 @@ async function wizard(mode, showFiles) {
     }
 
     async function configureActions(env) {
-      if (!env.actions) return;
+      if (!env.actions || project.shared?.imported) return;
       const plan = project.plan;
       const signature = actionsSignature(plan, env);
       const existing = project.actions?.[env.name];
@@ -502,11 +603,20 @@ async function wizard(mode, showFiles) {
         project.answers[env.name + '.' + name] = value;
       }
 
-      const options = [...plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain), 'Delete saved project', 'Done'];
+      const publish = project.shared ? 'Save shared changes to VPS' : 'Publish shared settings to VPS';
+      const options = [...plan.environments.map(env => env.name + ' · ' + env.branch + ' · ' + env.domain), publish, 'Delete saved project', 'Done'];
       for (;;) {
         section('Edit saved settings', 'Choose an environment. Changes are saved as you go.');
         const target = await pick('Environment', options, 'Done');
-        if (target === 'Done') return;
+        if (target === 'Done') {
+          if (project.shared && planRevision(plan) !== project.shared.baseline
+              && await yes('Save these local edits to the VPS', 'n')) await publishProject();
+          return;
+        }
+        if (target === publish) {
+          await publishProject();
+          return;
+        }
         if (target === 'Delete saved project') {
           await removeSavedProject(project);
           return;
@@ -540,7 +650,7 @@ async function wizard(mode, showFiles) {
               if (choice === 'Show records and verify') {
                 await reviewDns(plan, [env]);
               } else if (choice === 'Change hostname') {
-                if (installed) {
+                if (installed || (project.shared?.imported && env.actions)) {
                   console.log('  An installed GitHub workflow uses the current hostname. Update or remove that workflow before migrating it.');
                   continue;
                 }
@@ -565,7 +675,7 @@ async function wizard(mode, showFiles) {
           }
 
           if (action === 0) {
-            if (installed) {
+            if (installed || (project.shared?.imported && env.actions)) {
               console.log('  This branch has an installed GitHub workflow. Changing that branch mapping from Launchpad is not supported yet.');
               continue;
             }
@@ -759,6 +869,20 @@ async function wizard(mode, showFiles) {
       save();
     }
 
+    if (mode === 'deploy' && project.shared) {
+      const current = project.plan;
+      if (planRevision(current) !== project.shared.baseline) {
+        throw new Error('This project has local edits. Use setup → Save shared changes to VPS before deploying.');
+      }
+      const raw = manage(current, current.environments[0], 'plan-read');
+      const updated = readSharedPlan(raw, current.vps, current.ssh);
+      if (updated.repository !== current.repository || updated.app !== current.app) {
+        throw new Error('The shared project has a different identity. Reconnect to the server in setup.');
+      }
+      applySharedPlan(project, raw, current.vps, current.ssh);
+      save();
+      console.log('Shared project settings refreshed from the VPS.');
+    }
     const plan = project.plan;
     showPlan(plan, showFiles);
     if (mode === 'setup') {
@@ -769,6 +893,9 @@ async function wizard(mode, showFiles) {
         } else {
           console.log('GitHub Actions for ' + env.name + ' will be set up after its first successful deployment.');
         }
+      }
+      if (await yes('Publish this project to the VPS so another machine can discover it', 'n')) {
+        await publishProject();
       }
       console.log('Project saved. Run vps-launchpad deploy when you are ready.');
       return;
@@ -806,7 +933,7 @@ async function wizard(mode, showFiles) {
         continue;
       }
       if (next === 'Correct the hostname') {
-        if (project.actions?.[env.name]) {
+        if (project.actions?.[env.name] || (project.shared?.imported && env.actions)) {
           console.log('  An installed GitHub workflow uses the saved hostname. Restore DNS or update that workflow before migrating it.');
           continue;
         }
@@ -814,6 +941,7 @@ async function wizard(mode, showFiles) {
       }
     }
     if (hostname !== env.domain) {
+      if (project.shared) throw new Error('Edit the hostname in setup and publish it to the VPS before deploying.');
       if (!(await yes('Save ' + hostname + ' as the deployment hostname', 'y'))) return;
       saveDomain(plan, env, hostname);
     }
@@ -858,6 +986,7 @@ async function wizard(mode, showFiles) {
       portStatus = manage(plan, env, 'port-check', candidate + '\n', preflightArgs);
     }
     if (candidate !== env.hostPort) {
+      if (project.shared) throw new Error('Edit the VPS port in setup and publish it to the VPS before deploying.');
       const installed = project.actions?.[env.name];
       const sameWorkflow = installed?.signature === actionsSignature(plan, env);
       env.hostPort = candidate;
