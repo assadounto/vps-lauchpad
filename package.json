@@ -1,6 +1,6 @@
 {
   "name": "vps-launchpad",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "description": "Guided VPS deployment preview for Node.js apps",
   "bin": {
@@ -29,6 +29,8 @@
     "terminal.mjs",
     "monitor.mjs",
     "team-monitor.py",
+    "security.mjs",
+    "team-security.py",
     "team-ssh.mjs",
     "team-ui.mjs",
     "team-server.py",

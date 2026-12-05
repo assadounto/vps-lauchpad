@@ -2,7 +2,7 @@
 
 VPS Launchpad is a terminal wizard for deploying GitHub projects to a Linux VPS. Set up a project once, map Git branches to environments, and deploy over SSH. Launchpad builds the application image on the VPS, runs Docker Compose, configures the web proxy, and checks the app over HTTPS.
 
-The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.15.0**.
+The normal flow is **setup → env (if needed) → deploy → info or logs**. This guide covers the CLI through version **0.16.0**.
 
 ## Table of contents
 
@@ -25,6 +25,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 17. [Archive, restore, or delete a VPS project](#archive-restore-or-delete-a-vps-project)
 18. [Scale replicas on one VPS](#scale-replicas-on-one-vps)
 19. [Monitor VPS resources](#monitor-vps-resources)
+20. [Check VPS security](#check-vps-security)
 
 ## Requirements
 
@@ -68,7 +69,7 @@ Run `vps-launchpad login` to connect GitHub explicitly. Launchpad reuses your ex
 | `vps-launchpad access`              | Set up a named owner, onboard teammates, edit access, and view the VPS audit log.                |
 | `vps-launchpad env`                 | Manage runtime and Docker build variables for one environment.                                  |
 | `vps-launchpad deploy`              | Deploy or update the selected environment from its saved branch.                                |
-| `vps-launchpad doctor` | Check DNS, SSH, VPS port, Docker, proxy and environment files before deployment. |
+| `vps-launchpad doctor` | Run deployment readiness or a read-only VPS security check. |
 | `vps-launchpad info`                | Show the saved plan and inspect the VPS when the helper is available.                           |
 | `vps-launchpad logs`                | Read the selected Docker container’s latest logs or follow them live.                           |
 | `vps-launchpad --show-files`        | Run the unsaved preview wizard and print example Compose, environment, and Caddy configuration. |
@@ -356,3 +357,17 @@ Update the CLI and run `access` → **Set up or upgrade a team server** once on 
 The monitor shows host CPU utilization, load averages, RAM and swap, available space on the system and Docker filesystems, and per-container Docker CPU and memory for Launchpad projects. It reports the on-disk space used by managed local PostgreSQL and Redis volumes. PostgreSQL volume usage includes WAL and other files in its data directory. Redis volume usage measures persisted files. External database storage and Redis in-memory key size are outside this readout. The storage section reports a measurement as unavailable if it cannot complete within the scan limit.
 
 Live view fetches a new resource snapshot after a five-second pause. Volume sizes are sampled once a minute to limit disk scanning. Press Ctrl+C to exit. Only Server Owners can see the VPS-wide view.
+
+
+## Check VPS security
+
+Upgrade the VPS helper through `access` → **Set up or upgrade a team server**. Then run `vps-launchpad doctor` and choose **Server security check**, or run `vps-launchpad doctor --security`. Select a saved VPS as its Server Owner.
+
+The report checks:
+
+- Effective default OpenSSH configuration on disk for password, keyboard-interactive, public-key, and root login. SSH `Match` rules and process overrides can change these settings for a particular connection.
+- Host TCP and UDP listeners and published IPv4 and IPv6 ports on running Docker containers. Non-private or wildcard bindings for services such as PostgreSQL, Redis, and the Docker API are high-priority findings.
+- Local UFW, firewalld, nftables, and iptables evidence when available. Provider firewalls and actual internet reachability require separate verification.
+- APT unattended-upgrade scheduling and the server's reboot-required marker when supported. The schedule does not verify which security patches were installed.
+
+The check leaves SSH, firewall, update, and application settings untouched. It returns exit code 1 for high-priority findings. The existing **Deployment readiness** option remains available under `doctor`.

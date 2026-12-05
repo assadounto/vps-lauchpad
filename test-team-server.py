@@ -216,6 +216,17 @@ class TeamAccessTest(unittest.TestCase):
         with self.assertRaisesRegex(server.Denied, "Server Owner"):
             self.member("monitor", storage=True)
 
+    def test_security_check_requires_owner_and_valid_port(self):
+        self.grant("maintainer", extras=["logs", "secrets", "actions"])
+        with patch.object(server, "diagnostic_asset") as report:
+            with self.assertRaisesRegex(server.Denied, "Server Owner"):
+                self.member("security-check", sshPort=22)
+            with self.assertRaisesRegex(server.Denied, "Invalid SSH port"):
+                self.owner("security-check", sshPort=65536)
+            self.assertFalse(report.called)
+            self.owner("security-check", sshPort=2222)
+            report.return_value.report.assert_called_once_with(2222)
+
     def test_real_ed25519_key_matches_openssh(self):
         key = Path(self.temporary.name) / "key"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -276,6 +287,63 @@ class MonitorMetricsTest(unittest.TestCase):
             self.assertIsNone(row["bytes"])
             volume["Labels"]["com.docker.compose.project"] = "other-development"
             self.assertIsNone(self.metrics.measure_volume(volume, expected, root, deadline))
+
+
+
+class SecurityChecksTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("team_security", Path(__file__).with_name("team-security.py"))
+        cls.security = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.security)
+
+    def test_listener_classifies_ipv4_and_ipv6_bindings(self):
+        listeners = (
+            'tcp LISTEN 0 128 127.0.0.1:6379 0.0.0.0:* users:(("redis",pid=12,fd=1))\n'
+            'tcp LISTEN 0 128 [::]:5432 [::]:* users:(("postgres",pid=14,fd=1))\n'
+            'tcp LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=15,fd=1))\n'
+            'udp UNCONN 0 0 10.0.0.5:3029 0.0.0.0:*'
+        )
+        with patch.object(self.security, "command", return_value=listeners):
+            rows = self.security.host_listeners({("tcp", 2222)})
+        self.assertEqual([row["level"] for row in rows], ["info", "fail", "info", "info"])
+        self.assertIn("private", rows[3]["message"])
+
+    def test_docker_reports_remapped_database_port_and_host_network(self):
+        docker_rows = [
+            '"/db"\t"bridge"\t' + json.dumps({
+                "5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": "25432"}]
+            }),
+            '"/dns"\t"host"\t{}'
+        ]
+        with patch.object(self.security, "which", return_value="/usr/bin/docker"), patch.object(
+                self.security, "command", side_effect=["a" * 64, "\n".join(docker_rows)]):
+            rows = self.security.docker_bindings(set())
+        self.assertEqual([row["level"] for row in rows], ["fail", "warn"])
+        self.assertIn("PostgreSQL", rows[0]["message"])
+
+    def test_inactive_ufw_and_accept_policy_do_not_confirm_input_filter(self):
+        def probe(*args, **kwargs):
+            return {"ufw": "Status: inactive", "systemctl": "inactive",
+                    "nft": '{"nftables": []}', "iptables": "-P INPUT ACCEPT",
+                    "ip6tables": "-P INPUT ACCEPT"}.get(args[0])
+        with patch.object(self.security, "which", return_value="/usr/bin/tool"), patch.object(
+                self.security, "command", side_effect=probe):
+            rows = self.security.firewalls()
+        self.assertTrue(any(row["level"] == "warn" and "No active" in row["message"] for row in rows))
+
+    def test_reports_ssh_flags_and_apt_scheduling(self):
+        config = ("passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\n"
+                  "permitrootlogin prohibit-password\nport 2222")
+        with patch.object(self.security, "which", return_value="/usr/sbin/sshd"), patch.object(
+                self.security, "command", return_value=config):
+            rows, ports = self.security.server_ssh()
+        self.assertEqual(ports, {2222})
+        self.assertTrue(any(row["level"] == "warn" and "PermitRootLogin" in row["message"] for row in rows))
+        apt = 'APT::Periodic::Unattended-Upgrade "1";\nAPT::Periodic::Update-Package-Lists "1";'
+        with patch.object(self.security, "which", return_value="/usr/bin/apt-config"), patch.object(
+                self.security, "command", side_effect=[apt, "installed", "active"]):
+            self.assertEqual(self.security.automatic_updates()[0]["level"], "ok")
 
 
 if __name__ == "__main__":

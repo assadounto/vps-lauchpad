@@ -860,26 +860,43 @@ def scale_environment(command, env, actor, target, request):
     return {"count": wanted}
 
 
+def diagnostic_asset(name):
+    spec = importlib.util.spec_from_file_location("launchpad_" + name, ASSETS / ("team-" + name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def require_owner_key(actor, fingerprint, permission):
+    member = account_db().get(actor)
+    require(member and fingerprint in member["keys"] and member["owner"],
+            "Server Owner access is required " + permission + ".")
+
+
+def security_report(actor, fingerprint, ssh_port):
+    with lock("team"):
+        require_owner_key(actor, fingerprint, "to run the VPS security check")
+    require(port(ssh_port), "Invalid SSH port for the security check.")
+    return diagnostic_asset("security").report(ssh_port)
+
+
 def monitor_server(actor, fingerprint, include_storage):
     with lock("team"), lock("projects"):
-        member = account_db().get(actor)
-        require(member and fingerprint in member["keys"] and member["owner"],
-                "Server Owner access is required to view VPS metrics.")
+        require_owner_key(actor, fingerprint, "to view VPS metrics")
         targets = set()
         for file in PROJECTS.glob("*.json"):
             plan = load(file)
             for env in plan["environments"]:
                 targets.add(plan["app"] + "-" + env["name"])
-    spec = importlib.util.spec_from_file_location("launchpad_monitor", ASSETS / "team-monitor.py")
-    metrics = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(metrics)
-    return metrics.snapshot(targets, STATE, include_storage)
+    return diagnostic_asset("monitor").snapshot(targets, STATE, include_storage)
 
 
 def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_generation=None):
     if request.get("operation") == "monitor" and not ci_target:
         return monitor_server(actor, fingerprint, request.get("storage") is True)
     operation = request.get("operation")
+    if operation == "security-check" and not ci_target:
+        return security_report(actor, fingerprint, request.get("sshPort"))
     target = ci_target or request.get("target")
     with lock("team"), lock("projects"):
         if ci_target:
@@ -892,7 +909,7 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1}
+            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:

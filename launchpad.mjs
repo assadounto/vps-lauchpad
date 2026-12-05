@@ -17,6 +17,7 @@ import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, pub
   refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
 import { teamCall, validMember } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
+import { securityMenu } from './security.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -63,7 +64,7 @@ function githubList(endpoint, filter) {
   return result.stdout.split(/\r?\n/).filter(Boolean);
 }
 
-async function wizard(mode, showFiles) {
+async function wizard(mode, showFiles, securityOnly) {
   if (!stdin.isTTY) throw new Error('Run from a terminal, or use --demo.');
   banner(({ setup: 'Project setup', deploy: 'Deploy project', preview: 'Preview setup', info: 'Project info', env: 'App environment variables', logs: 'Container logs', doctor: 'Deployment readiness', scale: 'Scale app replicas', monitor: 'Live VPS monitor', access: 'Team access' })[mode]);
   console.log('  Press Enter to accept the value shown in brackets.');
@@ -189,6 +190,12 @@ async function wizard(mode, showFiles) {
   });
 
   try {
+    if (mode === 'doctor') {
+      const choice = securityOnly ? 'Server security check' :
+        await pick('Check', ['Deployment readiness', 'Server security check', 'Back'], 'Deployment readiness');
+      if (choice === 'Back') return;
+      if (choice === 'Server security check') return await securityMenu(pick);
+    }
     if (['deploy', 'info', 'env', 'logs', 'doctor', 'scale'].includes(mode) && !projects.length) {
       throw new Error('No saved projects. Run vps-launchpad setup first.');
     }
@@ -1351,13 +1358,14 @@ try {
       || (emailOptions.length && !isTlsEmail(tlsEmail))
       || ((acmeTerms || emailOptions.length) && !args.some(arg => ['deploy', '--deploy'].includes(arg)))) {
     throw new Error('Use both --tls-email=YOUR_EMAIL and --accept-acme-terms with deploy to request a certificate.');
-  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
+  } else if (args.some(arg => !['--help', '--demo', '--show-files', '--security', '--deploy', 'deploy', 'setup', 'info', 'env', 'logs', 'doctor', 'scale', 'monitor', 'access', '--accept-acme-terms'].includes(arg) && !arg.startsWith('--tls-email='))) {
     throw new Error('Unknown option. Run with --help for usage.');
   } else if (args.includes('--help')) {
     console.log('Usage: vps-launchpad [--demo] [--show-files]\n' +
       '       vps-launchpad setup [--show-files]\n' +
       '       vps-launchpad deploy [--show-files]\n' +
       '       vps-launchpad info | env | logs | doctor | scale | monitor | access\n' +
+      '       vps-launchpad doctor --security\n' +
       '       vps-launchpad login\n\n' +
       '  --demo        Preview sample DNS and deployment settings without network checks.\n' +
       '  --show-files  Print Docker Compose, env examples, and Caddy fragments.\n' +
@@ -1368,12 +1376,14 @@ try {
     if (modes.length > 1) throw new Error('Choose one command: setup, deploy, info, env, logs, doctor, scale, monitor, or access.');
     const mode = modes[0] === '--deploy' ? 'deploy' : modes[0] ?? 'preview';
     const showFiles = args.includes('--show-files');
+    const securityOnly = args.includes('--security');
+    if (securityOnly && mode !== 'doctor') throw new Error('Use --security with the doctor command.');
     if (isDemo && mode !== 'preview') throw new Error('--demo cannot be combined with a project command.');
     if (isDemo) {
       showDns(dnsRecords(demo));
       showPlan(demo, showFiles);
     } else {
-      await wizard(mode, showFiles);
+      await wizard(mode, showFiles, securityOnly);
     }
   }
 } catch (error) {
