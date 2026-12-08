@@ -288,22 +288,27 @@ fi
 
 if [[ ! -f Dockerfile ]]; then
   [[ -f package.json ]] || { echo "A root package.json or Dockerfile is required." >&2; exit 1; }
-  echo "Generating the default Node Dockerfile (npm, Prisma generation when needed, optional build, npm start)."
+  echo "Generating the default Node Dockerfile (npm or pnpm, Prisma generation when needed, optional build, app startup)."
   cat > "$work/Dockerfile" <<'DOCKERFILE'
 FROM node:22-bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY . .
+ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_AUTO_PIN=0
+COPY --chown=node:node . .
 RUN node -e '\
   const fs = require("node:fs"); \
   const pkg = require("./package.json"); \
-  const otherLock = ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].some(file => fs.existsSync(file)); \
+  const declared = pkg.packageManager; \
   const npmLock = ["package-lock.json", "npm-shrinkwrap.json"].some(file => fs.existsSync(file)); \
-  if ((pkg.packageManager && !pkg.packageManager.startsWith("npm@")) || (otherLock && !npmLock)) { \
-    throw new Error("Launchpad defaults use npm. Add a Dockerfile for pnpm, Yarn, or Bun."); \
+  const pnpmLock = fs.existsSync("pnpm-lock.yaml"); \
+  const otherLock = ["yarn.lock", "bun.lock", "bun.lockb"].some(file => fs.existsSync(file)); \
+  const manager = declared ? declared.split("@")[0] : pnpmLock && !npmLock ? "pnpm" : "npm"; \
+  if ((declared && !/^(npm|pnpm)@.+$/.test(declared)) || (!declared && !npmLock && !pnpmLock && otherLock)) { \
+    throw new Error("Launchpad defaults support npm and pnpm. Add a Dockerfile for Yarn or Bun."); \
   } \
+  fs.writeFileSync("/usr/local/share/launchpad-package-manager", manager); \
   if (!pkg.scripts?.start && !fs.existsSync("server.js")) { \
     throw new Error("Add a start script to package.json that runs your server (for example, node dist/server.js)."); \
   }'
@@ -320,20 +325,35 @@ RUN --mount=type=secret,id=launchpad_build_env \
            esac; \
          done < /run/secrets/launchpad_build_env; \
        fi \
-    && if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
+    && manager=$(cat /usr/local/share/launchpad-package-manager) \
+    && if [ "$manager" = pnpm ]; then \
+         corepack enable pnpm \
+         && if node -e 'process.exit(require("./package.json").packageManager ? 0 : 1)'; then \
+              corepack install; \
+            else \
+              corepack install --global pnpm@10; \
+            fi \
+         && chown -R node:node "$COREPACK_HOME" \
+         && if [ -f pnpm-lock.yaml ]; then \
+              pnpm install --frozen-lockfile --prod=false; \
+            else \
+              pnpm install --no-frozen-lockfile --prod=false; \
+            fi; \
+       elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then \
          npm ci --include=dev; \
        else \
          npm install --include=dev; \
        fi \
     && if node -e 'process.exit(require("./package.json").scripts?.["prisma:generate"] ? 0 : 1)'; then \
-         npm run prisma:generate; \
+         "$manager" run prisma:generate; \
        elif [ -x ./node_modules/.bin/prisma ]; then \
          ./node_modules/.bin/prisma generate; \
        fi \
-    && npm run --if-present build
+    && "$manager" run --if-present build
 ENV NODE_ENV=production
 USER node
-CMD ["npm", "start"]
+RUN node -e 'require("node:fs").accessSync("package.json", require("node:fs").constants.R_OK)'
+CMD ["sh", "-c", "manager=$(cat /usr/local/share/launchpad-package-manager) && if [ \"$manager\" = pnpm ] && node -e 'process.exit(require(\"./package.json\").scripts?.start ? 1 : 0)'; then exec node server.js; else exec \"$manager\" start; fi"]
 DOCKERFILE
   # Dockerfile-specific ignore rules apply even when the project supplies .dockerignore.
   if [[ -f .dockerignore ]]; then cp -- .dockerignore "$work/Dockerfile.dockerignore"; fi

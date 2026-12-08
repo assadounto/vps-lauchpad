@@ -39,7 +39,7 @@ The normal flow is **setup → env (if needed) → deploy → info or logs**. Th
 | VPS           | An existing SSH administrator account with root or sudo access for enrollment. Supported automatic package setup uses Ubuntu or Debian repositories and systemd. |
 | Docker        | A working Docker daemon and Compose v2. Use Compose **2.30 or newer** for runtime app variables and managed service URLs. The default Dockerfile uses BuildKit.  |
 | Networking    | Reachable SSH port and an app hostname you control. Public ports 80 and 443 need to reach the compatible web proxy for HTTPS.                                    |
-| Application   | A root Dockerfile or compatible npm app, listening on `0.0.0.0` and the assigned `PORT`, with a successful `GET /health` response.                               |
+| Application   | A root Dockerfile or compatible npm or pnpm app, listening on `0.0.0.0` and the assigned `PORT`, with a successful `GET /health` response.                               |
 
 ## Install and update
 
@@ -157,11 +157,11 @@ Use a root `package.json` with `npm start`. For TypeScript, define `build` and p
 
 Bind the server to `0.0.0.0`, read the `PORT` variable, and implement an unauthenticated `GET /health` endpoint. For a database-backed app, a readiness check can also confirm required dependencies are usable.
 
-The default image uses Node.js 22, installs npm dependencies including dev dependencies, generates Prisma Client when the CLI is installed or a `prisma:generate` script is configured, then runs an optional `build` script and starts with `npm start`. A root Dockerfile takes precedence. Use one if your app requires pnpm, Yarn, Bun, an alternate runtime, or a custom build layout.
+The default image uses Node.js 22 and selects npm or pnpm from `package.json`’s `packageManager` field. Without that field, a root `pnpm-lock.yaml` selects pnpm unless an npm lockfile also exists. Launchpad uses Corepack to install the declared pnpm version, or pnpm 10 when the version is unspecified. Commit `pnpm-lock.yaml` for frozen installs. The generated image installs development dependencies, generates Prisma Client when configured or available, runs an optional `build` script, and starts the app with the selected package manager. A root Dockerfile takes precedence. Use one for Yarn, Bun, an alternate runtime, or a custom build layout.
 
 ### Next.js
 
-For a standard npm project that runs as a Node server:
+For a standard npm or pnpm project that runs as a Node server:
 
 ```json
 {
