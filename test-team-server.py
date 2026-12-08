@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,49 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("team_server", Path(__file__).with_name("team-server.py"))
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
+
+
+class DeploymentArchiveTest(unittest.TestCase):
+    def test_extraction_preserves_entrypoint_permissions_with_private_umask(self):
+        deployment = Path(__file__).with_name("deploy-remote.sh").read_text()
+        extraction = deployment.split("phase='source extraction and image build'\n", 1)[1]
+        extraction = extraction.split('cd "$work/source"', 1)[0]
+
+        # Bypass the root-only ownership and user switch. Run real tar under
+        # the same inherited umask as the team helper.
+        shell = """
+set -e
+work=$1
+install() { command install -d "${@:4}"; }
+runuser() { "${@:4}"; }
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "source.tar.gz"
+            with tarfile.open(archive, "w:gz") as source:
+                for name, mode in [("bin", 0o755), ("bin/docker-entrypoint.sh", 0o755),
+                                   ("package.json", 0o644), ("private.txt", 0o600)]:
+                    item = tarfile.TarInfo(f"project/{name}")
+                    item.mode = mode
+                    if name == "bin":
+                        item.type = tarfile.DIRTYPE
+                    source.addfile(item)
+
+            # Every deployment starts with a fresh work directory.
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    work = root / str(attempt)
+                    work.mkdir()
+                    with archive.open("rb") as source:
+                        subprocess.run(
+                            ["bash", "-c", shell + extraction + '\n[[ $(umask) == 0077 ]]',
+                             "test", str(work)],
+                            stdin=source, umask=0o077, check=True,
+                        )
+                    for name, mode in [(".", 0o700), ("bin", 0o755),
+                                       ("bin/docker-entrypoint.sh", 0o755),
+                                       ("package.json", 0o644), ("private.txt", 0o600)]:
+                        self.assertEqual((work / "source" / name).stat().st_mode & 0o777, mode)
 
 
 class TeamAccessTest(unittest.TestCase):
