@@ -125,8 +125,10 @@ start_services() {
         process.exit(result.status ?? 1);
       }
       if (pkg.scripts?.["prisma:migrate:deploy"]) {
-        console.log("Migration command: npm run prisma:migrate:deploy");
-        run("npm", ["run", "prisma:migrate:deploy"]);
+        const marker = "/usr/local/share/launchpad-package-manager";
+        const manager = existsSync(marker) && readFileSync(marker, "utf8") === "pnpm" ? "pnpm" : "npm";
+        console.log(`Migration command: ${manager} run prisma:migrate:deploy`);
+        run(manager, ["run", "prisma:migrate:deploy"]);
       }
       if (!existsSync(prisma)) {
         console.error("Prisma CLI not found in the release image. Install it or define prisma:migrate:deploy.");
