@@ -291,9 +291,9 @@ The interactive terminal highlights headings, default choices, passed checks and
 
 ### Set up a server owner
 
-Run `vps-launchpad access` and select **Set up or upgrade a team server**. Enter your VPS address, SSH port, your personal account name such as `rich`, and the existing administrator login. If you create your first project through `setup`, you can create the owner during the same setup.
+Run `vps-launchpad access` and select **Set up or upgrade a team server**. Enter your VPS address, SSH port, your personal account name, and the existing administrator login. If you create your first project through `setup`, you can create the owner during the same setup.
 
-Launchpad connects as root or an existing administrator with noninteractive sudo, installs the server helper, creates your named SSH account and verifies login using your device key. Team setup can install Python 3, sudo and Git on Debian or Ubuntu when they are missing. Named accounts use key-based access through Launchpad. Keep your original admin access for recovery and server-helper upgrades.
+Launchpad connects as root or an existing administrator with noninteractive sudo, installs the server helper, creates your named SSH account and verifies login using your device key. Team setup can install Python 3, sudo and Git on Debian or Ubuntu when they are missing. Named accounts use key-based access through Launchpad. Keep your original admin access for recovery and server-helper upgrades. Run this flow again when you need to install updated team helpers on the VPS. Routine deploys use your saved named account.
 
 ### Invite a teammate
 

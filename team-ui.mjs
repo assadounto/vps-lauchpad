@@ -7,7 +7,7 @@ import { applySharedPlan, planRevision, sharedPlan } from './server-projects.mjs
 import { deleteProject, saveProject } from './projects.mjs';
 import { removeActions } from './actions.mjs';
 import { fingerprint, finishApproval, makeApproval, makeJoinRequest, pinHost, publicTeamKey, readJoinRequest,
-  saveServer, teamCall, teamServers, validMember, verifiedHostKeys } from './team-ssh.mjs';
+  defaultMemberName, saveServer, teamCall, teamServers, validMember, verifiedHostKeys } from './team-ssh.mjs';
 import { heading, status } from './terminal.mjs';
 
 const installer = readFileSync(new URL('./team-install.py', import.meta.url), 'utf8');
@@ -87,8 +87,7 @@ export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }
 
   async function memberConnection() {
     const { vps, port } = await connection();
-    const user = await ask('Your Launchpad username', '', validMember,
-      { hint: 'Use a personal name, such as chris.' });
+    const user = await ask('Your Launchpad username', defaultMemberName(), validMember);
     return { vps, ssh: { user, port, team: true } };
   }
 
@@ -160,7 +159,11 @@ export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }
   if (choice === bootstrap) {
     const defaults = projects.find(item => item.plan?.vps)?.plan;
     const { vps, port } = await connection(defaults);
-    const user = await ask('Your personal Launchpad username', 'rich', validMember);
+    const names = new Set(servers.filter(server => sameServer(server, { vps, ssh: { port } }))
+      .map(server => server.ssh.user));
+    const saved = defaults?.ssh?.team && sameServer(defaults, { vps, ssh: { port } })
+      ? defaults.ssh.user : names.size === 1 ? [...names][0] : undefined;
+    const user = await ask('Your personal Launchpad username', defaultMemberName(saved), validMember);
     const admin = await ask('Current VPS administrator', defaults?.ssh?.team ? 'root' : defaults?.ssh?.user ?? 'root',
       value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
     const ssh = { user, port, team: true };
