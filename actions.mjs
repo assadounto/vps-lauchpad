@@ -23,7 +23,7 @@ function api(path, method = 'GET', data, optional = false) {
 const launchpadSecrets = ['LAUNCHPAD_SSH_KEY', 'LAUNCHPAD_KNOWN_HOSTS', 'LAUNCHPAD_VPS_HOST',
   'LAUNCHPAD_SSH_PORT', 'LAUNCHPAD_SSH_USER', 'LAUNCHPAD_DEPLOY_TARGET', 'LAUNCHPAD_HEALTH_URL'];
 
-function workflow(plan, env, target, legacy = false) {
+function workflow(plan, env, target, legacy = false, showStages = true) {
   const variable = name => '$' + '{{ ' + name + ' }}';
   const yaml = value => JSON.stringify(String(value));
   const setting = (secret, value) => legacy ? yaml(value) : variable('secrets.' + secret);
@@ -69,11 +69,14 @@ function workflow(plan, env, target, legacy = false) {
     '          printf \'%s\\n\' "$KNOWN_HOSTS" > "$work/known_hosts"',
     '          unset DEPLOY_KEY KNOWN_HOSTS',
     '          printf \'%s\\n\\n\' "$GITHUB_SHA" > "$work/source"',
+    ...showStages ? ['          echo "Download the pushed commit"'] : [],
     '          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" >> "$work/source"',
+    ...showStages ? ['          echo "Deploy the release over SSH"'] : [],
     '          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\',
     '            -o ForwardAgent=no -o ConnectTimeout=15 -o UserKnownHostsFile="$work/known_hosts" \\',
     '            -i "$work/key" -p "$VPS_PORT" -l ' + (legacy ? 'launchpad-deploy' : '"$VPS_USER"')
       + ' -- "$VPS_HOST" "$DEPLOY_TARGET" < "$work/source"',
+    ...showStages ? ['          echo "Check public HTTPS health"'] : [],
     '          curl --fail --silent --show-error --max-time 10 --retry 3 "$HEALTH_URL" >/dev/null',
     ''
   ].join('\n');
@@ -92,7 +95,8 @@ export function enableActions(plan, env) {
   const contents = workflow(plan, env, target);
   const existing = api(ref + '?ref=' + branch, 'GET', undefined, true);
   const previous = existing ? Buffer.from(existing.content, 'base64').toString('utf8') : null;
-  if (previous !== null && previous !== contents && previous !== workflow(plan, env, target, true)) {
+  if (previous !== null && ![contents, workflow(plan, env, target, true), workflow(plan, env, target, false, false),
+    workflow(plan, env, target, true, false)].includes(previous)) {
     throw new Error('A different workflow already exists at ' + path + ' on ' + env.branch + '. Review it before enabling Actions.');
   }
 
@@ -162,7 +166,8 @@ export function removeActions(plan, env) {
   const existing = api(ref + '?ref=' + branch, 'GET', undefined, true);
   if (existing) {
     const previous = Buffer.from(existing.content, 'base64').toString('utf8');
-    if (![workflow(plan, env, target), workflow(plan, env, target, true)].includes(previous)) {
+    if (![workflow(plan, env, target), workflow(plan, env, target, true), workflow(plan, env, target, false, false),
+      workflow(plan, env, target, true, false)].includes(previous)) {
       throw new Error('The workflow was customized. Review and remove it directly on GitHub.');
     }
     api(ref, 'DELETE', { branch: env.branch, sha: existing.sha, message: 'Remove Launchpad workflow for ' + env.name });
