@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
 import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
   refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
-import { teamCall, validMember } from './team-ssh.mjs';
+import { defaultMemberName, teamCall, validMember } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
 import { securityMenu } from './security.mjs';
 import { alertsMenu } from './alerts.mjs';
@@ -1013,7 +1013,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         } else if (await yes('Set up a personal Server Owner SSH account', 'y',
           'Launchpad can create your account and key using your current administrator login once.')) {
           section('Server Owner SSH');
-          const user = await ask('Your personal Launchpad username', 'rich', validMember);
+          const user = await ask('Your personal Launchpad username', defaultMemberName(), validMember);
           const admin = await ask('Current VPS administrator', 'root', name => /^[a-z_][a-z0-9_-]{0,31}$/i.test(name));
           const sshPort = await port('ssh.port', 'SSH port', 22, validPort);
           plan.ssh = { user, port: sshPort, team: true };

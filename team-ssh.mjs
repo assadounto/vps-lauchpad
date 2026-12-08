@@ -2,11 +2,21 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { isHostname } from './dns.mjs';
 
 export const validMember = name => /^[a-z_][a-z0-9_-]{0,30}$/.test(name) && !['root', 'launchpad-deploy'].includes(name);
+export function defaultMemberName(saved) {
+  if (saved && validMember(saved)) return saved;
+  try {
+    const local = userInfo().username.toLowerCase();
+    return validMember(local) ? local : '';
+  } catch {
+    return '';
+  }
+}
+
 const state = join(homedir(), '.vps-launchpad');
 const serverId = (vps, ssh) => hash(vps + ':' + ssh.port + ':' + ssh.user);
 const hostId = (vps, ssh) => hash(vps + ':' + ssh.port);
