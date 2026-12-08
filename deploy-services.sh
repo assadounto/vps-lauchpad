@@ -116,7 +116,17 @@ start_services() {
     compose "$active" run -T --no-deps --rm --entrypoint node app -e '
       const { spawnSync } = require("node:child_process");
       const { existsSync, readFileSync } = require("node:fs");
-      const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+      let manifest;
+      try {
+        manifest = readFileSync("package.json", "utf8");
+      } catch (error) {
+        if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+        const user = process.getuid?.() ?? "unknown";
+        console.error(`Prisma cannot read ${process.cwd()}/package.json as UID ${user} in the release image.`);
+        console.error("For a custom Dockerfile, make the manifest and its parent directories accessible to the final USER. For a generated image, upgrade the VPS deployment helper and retry.");
+        process.exit(1);
+      }
+      const pkg = JSON.parse(manifest);
       const prisma = "./node_modules/.bin/prisma";
       const options = { env: { ...process.env, CI: "true" } };
       function run(command, args) {
