@@ -296,7 +296,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV COREPACK_HOME=/opt/corepack COREPACK_ENABLE_AUTO_PIN=0
-COPY . .
+COPY --chown=node:node . .
 RUN node -e '\
   const fs = require("node:fs"); \
   const pkg = require("./package.json"); \
@@ -352,6 +352,7 @@ RUN --mount=type=secret,id=launchpad_build_env \
     && "$manager" run --if-present build
 ENV NODE_ENV=production
 USER node
+RUN node -e 'require("node:fs").accessSync("package.json", require("node:fs").constants.R_OK)'
 CMD ["sh", "-c", "manager=$(cat /usr/local/share/launchpad-package-manager) && if [ \"$manager\" = pnpm ] && node -e 'process.exit(require(\"./package.json\").scripts?.start ? 1 : 0)'; then exec node server.js; else exec \"$manager\" start; fi"]
 DOCKERFILE
   # Dockerfile-specific ignore rules apply even when the project supplies .dockerignore.
