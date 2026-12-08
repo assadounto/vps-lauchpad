@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isIP } from 'node:net';
 import { isHostname } from './dns.mjs';
@@ -72,7 +73,7 @@ export async function withServerAdmin(vps, ssh, action) {
       !Number.isInteger(ssh.port) || ssh.port < 1 || ssh.port > 65535) {
     throw new Error('Invalid VPS SSH settings.');
   }
-  const dir = mkdtempSync('/tmp/vps-launchpad-');
+  const dir = mkdtempSync(join(tmpdir(), 'vps-launchpad-'));
   const socket = join(dir, 'ssh');
   const target = ['-p', String(ssh.port), '-l', ssh.user, '--', vps];
   let opened = false;
