@@ -114,6 +114,20 @@ rollback() {
   clear_pending || return 1
 }
 
+log_startup_failure() {
+  local index
+  local -a services=()
+  for index in "${!replica_ports[@]}"; do
+    services+=("$(replica_name "$index")")
+  done
+  echo "Application container state before rollback:"
+  timeout 5s docker compose --project-name "$project" -f "$active" ps --all \
+    --format 'table {{.Service}}\t{{.State}}\t{{.ExitCode}}' "${services[@]}" || true
+  echo "Application startup logs before rollback (up to 100 lines per container):"
+  timeout 5s docker compose --project-name "$project" -f "$active" logs --no-color --timestamps \
+    --since "$startup_started" --tail 100 "${services[@]}" || true
+}
+
 cleanup() {
   status=$?
   if (( status != 0 && status != 42 && status != 43 )); then
@@ -121,6 +135,9 @@ cleanup() {
       printf 'Deployment failed during %s (exit %s). Someone with Logs access can read the VPS deployment log.\n' "$phase" "$status" >&3
     fi
     printf '[%s] Deployment failed during %s (exit %s).\n' "$(date -u +%FT%TZ)" "$phase" "$status" >&2
+    if [[ $phase == "application startup and health check" && -n ${startup_started:-} ]]; then
+      log_startup_failure
+    fi
   fi
   if (( status != 0 && transaction )) && [[ -d $pending ]]; then
     if rollback; then
@@ -450,6 +467,7 @@ if [[ $operation == restore && $postgres == 1 ]]; then
   phase='PostgreSQL data restore'
   restore_postgres
 fi
+startup_started=$(date -u +%FT%T.%NZ)
 phase='application startup and health check'
 if (( ${#replica_ports[@]} > 1 )) && [[ -f $pending/previous.caddy &&
     $(sed -n '2p' "$pending/previous.owner") == "$domain" &&
