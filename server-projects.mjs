@@ -73,19 +73,24 @@ export async function withServerAdmin(vps, ssh, action) {
       !Number.isInteger(ssh.port) || ssh.port < 1 || ssh.port > 65535) {
     throw new Error('Invalid VPS SSH settings.');
   }
-  const dir = mkdtempSync(join(tmpdir(), 'vps-launchpad-'));
-  const socket = join(dir, 'ssh');
+  const useMultiplexing = process.platform !== 'win32';
+  const dir = useMultiplexing ? mkdtempSync(join(tmpdir(), 'vps-launchpad-')) : undefined;
+  const socket = dir ? join(dir, 'ssh') : undefined;
+  const sessionArgs = socket ? ['-S', socket, '-o', 'BatchMode=yes']
+    : ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no'];
   const target = ['-p', String(ssh.port), '-l', ssh.user, '--', vps];
   let opened = false;
   try {
-    const connect = spawnSync('ssh', ['-M', '-S', socket, '-fN', '-o', 'ConnectTimeout=15',
-      '-o', 'ForwardAgent=no', ...target], { stdio: 'inherit' });
-    if (connect.error || connect.status !== 0) throw new Error('Unable to open the VPS administrator connection.');
-    opened = true;
+    if (socket) {
+      const connect = spawnSync('ssh', ['-M', '-S', socket, '-fN', '-o', 'ConnectTimeout=15',
+        '-o', 'ForwardAgent=no', ...target], { stdio: 'inherit' });
+      if (connect.error || connect.status !== 0) throw new Error('Unable to open the VPS administrator connection.');
+      opened = true;
+    }
     const run = (operation, ...args) => {
       const command = (ssh.user === 'root' ? '' : 'sudo -n -- ') + 'bash -c '
         + [serverScript, 'launchpad-projects', operation, ...args].map(quote).join(' ');
-      const result = spawnSync('ssh', ['-S', socket, '-T', '-o', 'BatchMode=yes', ...target, command], {
+      const result = spawnSync('ssh', ['-T', ...sessionArgs, ...target, command], {
         encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000
       });
       if (result.error || result.status !== 0) {
@@ -102,7 +107,7 @@ export async function withServerAdmin(vps, ssh, action) {
         + 'exec /usr/bin/python3 -I -c "$1"';
       const command = (ssh.user === 'root' ? '' : 'sudo -n -- ') + 'bash -c '
         + [prerequisites, 'launchpad-team-install', script].map(quote).join(' ');
-      const result = spawnSync('ssh', ['-S', socket, '-T', '-o', 'BatchMode=yes', ...target, command], {
+      const result = spawnSync('ssh', ['-T', ...sessionArgs, ...target, command], {
         input: JSON.stringify(payload), encoding: 'utf8', timeout: 300_000, maxBuffer: 4 * 1024 * 1024
       });
       if (result.error || result.status !== 0) {
@@ -112,6 +117,6 @@ export async function withServerAdmin(vps, ssh, action) {
     return await action(run, socket, installTeam);
   } finally {
     if (opened) spawnSync('ssh', ['-S', socket, '-O', 'exit', ...target], { stdio: 'ignore', timeout: 5000 });
-    rmSync(dir, { recursive: true, force: true });
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 }
