@@ -272,9 +272,13 @@ fi
 
 phase='source extraction and image build'
 chmod 0711 "$work"
-install -d -o launchpad-deploy -m 0755 "$work/source"
-runuser -u launchpad-deploy -- tar -xzf - -C "$work/source" \
-  --strip-components=1 --no-same-owner --no-same-permissions
+install -d -o launchpad-deploy -m 0700 "$work/source"
+(
+  # Keep the private umask elsewhere without stripping access for image users.
+  umask 022
+  runuser -u launchpad-deploy -- tar -xzf - -C "$work/source" \
+    --strip-components=1 --no-same-owner --no-same-permissions
+)
 cd "$work/source"
 for file in Dockerfile Dockerfile.dockerignore .dockerignore; do
   if [[ -e $file || -L $file ]]; then
