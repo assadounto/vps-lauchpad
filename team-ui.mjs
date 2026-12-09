@@ -10,7 +10,7 @@ import { fingerprint, finishApproval, makeApproval, makeJoinRequest, pinHost, pu
   defaultMemberName, saveServer, teamCall, teamServers, validMember, verifiedHostKeys } from './team-ssh.mjs';
 import { heading, status } from './terminal.mjs';
 
-const installer = readFileSync(new URL('./team-install.py', import.meta.url), 'utf8');
+const installer = readFileSync(new URL('./team-install.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const serverLabel = ({ vps, ssh }) => ssh.user + '@' + vps + ':' + ssh.port;
 const sameServer = (left, right) => left?.vps === right?.vps && left?.ssh?.port === right?.ssh?.port;
 const sameProject = (left, right) => left.app === right.app && left.repository === right.repository;

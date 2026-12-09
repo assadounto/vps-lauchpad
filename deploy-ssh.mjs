@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-const enrollScript = readFileSync(new URL('./enroll-remote.sh', import.meta.url), 'utf8');
+const enrollScript = readFileSync(new URL('./enroll-remote.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const user = 'launchpad-deploy';
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const digest = value => createHash('sha256').update(value).digest('hex');

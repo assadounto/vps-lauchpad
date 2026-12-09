@@ -6,31 +6,31 @@ import { join } from 'node:path';
 import { prepareSsh, savedSshArgs } from './deploy-ssh.mjs';
 import { teamArgs, teamCall, teamHeader } from './team-ssh.mjs';
 
-const portScript = readFileSync(new URL('./vps-ports.sh', import.meta.url), 'utf8');
-const envSource = readFileSync(new URL('./env-source.sh', import.meta.url), 'utf8');
+const portScript = readFileSync(new URL('./vps-ports.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const envSource = readFileSync(new URL('./env-source.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const withPortCheck = script => script.replace('# __LAUNCHPAD_PORT_CHECK__', () => portScript)
   .replace('# __LAUNCHPAD_ENV_SOURCE__', () => envSource);
-const serverHelpers = readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8');
-const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8'))
+const serverHelpers = readFileSync(new URL('./server-prerequisites.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const remoteScript = withPortCheck(readFileSync(new URL('./deploy-remote.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n'))
   .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers)
-  .replace('# __LAUNCHPAD_RESTORE_HELPERS__', () => readFileSync(new URL('./deploy-restore.sh', import.meta.url), 'utf8'))
-  .replace('# __LAUNCHPAD_REPLICA_HELPERS__', () => readFileSync(new URL('./deploy-replicas.sh', import.meta.url), 'utf8'))
-  .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8'));
+  .replace('# __LAUNCHPAD_RESTORE_HELPERS__', () => readFileSync(new URL('./deploy-restore.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n'))
+  .replace('# __LAUNCHPAD_REPLICA_HELPERS__', () => readFileSync(new URL('./deploy-replicas.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n'))
+  .replace('# __LAUNCHPAD_SERVICE_HELPERS__', () => readFileSync(new URL('./deploy-services.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
 
-const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8'));
+const manageScript = withPortCheck(readFileSync(new URL('./manage-remote.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n'));
 
 export const teamFiles = {
   'deploy-remote.sh': remoteScript,
   'manage-remote.sh': manageScript,
-  'lifecycle-remote.sh': readFileSync(new URL('./lifecycle-remote.sh', import.meta.url), 'utf8')
+  'lifecycle-remote.sh': readFileSync(new URL('./lifecycle-remote.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
     .replace('# __LAUNCHPAD_SERVER_HELPERS__', () => serverHelpers),
-  'team-restore.py': readFileSync(new URL('./team-restore.py', import.meta.url), 'utf8'),
-  'team-backup.py': readFileSync(new URL('./team-backup.py', import.meta.url), 'utf8'),
-  'team-alerts.py': readFileSync(new URL('./team-alerts.py', import.meta.url), 'utf8'),
-  'team-security.py': readFileSync(new URL('./team-security.py', import.meta.url), 'utf8'),
-  'team-monitor.py': readFileSync(new URL('./team-monitor.py', import.meta.url), 'utf8'),
-  'team-server.py': readFileSync(new URL('./team-server.py', import.meta.url), 'utf8'),
-  'enroll-remote.sh': readFileSync(new URL('./enroll-remote.sh', import.meta.url), 'utf8')
+  'team-restore.py': readFileSync(new URL('./team-restore.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'team-backup.py': readFileSync(new URL('./team-backup.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'team-alerts.py': readFileSync(new URL('./team-alerts.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'team-security.py': readFileSync(new URL('./team-security.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'team-monitor.py': readFileSync(new URL('./team-monitor.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'team-server.py': readFileSync(new URL('./team-server.py', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
+  'enroll-remote.sh': readFileSync(new URL('./enroll-remote.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 };
 
 const optionsFor = (plan, env) => plan.ssh.team ? teamArgs(plan.vps, plan.ssh) : savedSshArgs(plan, env);

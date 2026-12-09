@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { isIP } from 'node:net';
 import { isHostname } from './dns.mjs';
 
-const serverScript = readFileSync(new URL('./server-projects.sh', import.meta.url), 'utf8');
+const serverScript = readFileSync(new URL('./server-projects.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const digest = value => createHash('sha256').update(value).digest('hex');
 
