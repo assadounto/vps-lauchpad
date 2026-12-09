@@ -82,7 +82,7 @@ function workflow(plan, env, target, legacy = false, showStages = true) {
   ].join('\n');
 }
 
-export function enableActions(plan, env) {
+export function enableActions(plan, env, { resetKey = false } = {}) {
   if (!/^[A-Za-z0-9._/-]+$/.test(env.branch)) {
     throw new Error('Actions setup supports branch names made of letters, digits, dots, underscores, slashes, and hyphens.');
   }
@@ -126,8 +126,8 @@ export function enableActions(plan, env) {
     const opts = ['--repo', plan.repository, '--env', target];
     const secretNames = new Set(JSON.parse(command('gh', ['secret', 'list', '--json', 'name', ...opts])).map(item => item.name));
     const putSecret = (name, value) => command('gh', ['secret', 'set', name, ...opts], String(value));
-    const registered = !plan.ssh.team || teamCall(plan.vps, plan.ssh, 'ci-status', { target: plan.app + '-' + env.name });
-    if (!secretNames.has('LAUNCHPAD_SSH_KEY') || !registered) {
+    const registered = resetKey || !plan.ssh.team || teamCall(plan.vps, plan.ssh, 'ci-status', { target: plan.app + '-' + env.name });
+    if (resetKey || !secretNames.has('LAUNCHPAD_SSH_KEY') || !registered) {
       const key = join(work, 'key');
       command('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
       const publicKey = readFileSync(key + '.pub', 'utf8').trim().split(/\s+/).slice(0, 2).join(' ');

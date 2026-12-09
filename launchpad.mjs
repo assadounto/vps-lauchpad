@@ -624,7 +624,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
       save();
     }
 
-    async function configureActions(env, refresh = false) {
+    async function configureActions(env, refresh = false, resetKey = false) {
       const plan = project.plan;
       if (!env.actions || project.shared?.imported || !canTeam(plan, env, 'actions')) return;
       const signature = actionsSignature(plan, env);
@@ -637,7 +637,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
       console.log('Setting up GitHub Actions for ' + env.branch + ' → ' + env.domain + '.');
       prompt.close();
       try {
-        const path = enableActions(plan, env);
+        const path = enableActions(plan, env, { resetKey });
         project.actions ??= {};
         project.actions[env.name] = { signature, path };
         save();
@@ -726,17 +726,19 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
           if (path === '/health') delete next.healthPath;
           else next.healthPath = path;
         } else if (action === 'GitHub Actions') {
-          const options = ['Install or refresh workflow', 'Back'];
+          const reset = 'Reset workflow credentials';
+          const options = ['Install or refresh workflow', reset, 'Back'];
           if (canEdit) options.unshift('Change push-to-deploy preference');
           const choice = await pick('GitHub Actions', options, 'Back');
           if (choice === 'Back') continue;
-          if (choice === 'Install or refresh workflow') {
+          if (choice === 'Install or refresh workflow' || choice === reset) {
             if (!env.actions) {
               console.log('Enable push-to-deploy in this environment’s settings first.');
               continue;
             }
+            if (choice === reset && !(await yes('Replace the deployment SSH key for ' + env.name, 'n'))) continue;
             connectGitHub();
-            await configureActions(env, true);
+            await configureActions(env, true, choice === reset);
             continue;
           }
           next.actions = await yes('Request push-to-deploy', env.actions ? 'y' : 'n',
