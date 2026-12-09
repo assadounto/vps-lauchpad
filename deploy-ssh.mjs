@@ -80,10 +80,19 @@ export function prepareSsh(plan, env, ssh, remoteScript, manageScript, ciPublicK
       + 'read -r tls_email\n'
       + '[[ -z $tls_email || $tls_email =~ ^[a-zA-Z0-9][a-zA-Z0-9.!_+%-]*@[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)+$ ]] || exit 1\n'
       + 'exec bash -c ' + quote(remoteScript) + ' launchpad ' + settings + ' "$request" "$tls_email" ' + serviceFlags + '\n';
-    const command = (ssh.user === 'root' ? '' : adminSocket ? 'sudo -n -- ' : 'sudo -- ') + 'bash -c '
+    const direct = process.platform === 'win32';
+    const sudo = ssh.user === 'root' ? '' : adminSocket || direct ? 'sudo -n -- ' : 'sudo -- ';
+    const command = direct ? sudo + 'bash -s' : sudo + 'bash -c '
       + [enrollScript, 'launchpad-enroll', project, publicKey, helper, ciPublicKey ?? ''].map(quote).join(' ');
-    const result = spawnSync('ssh', ['-tt', ...(adminSocket ? ['-S', adminSocket, '-o', 'BatchMode=yes'] : []), ...sshArgs(plan.vps, ssh.port, ssh.user), command], { stdio: 'inherit' });
-    if (result.status !== 0) throw new Error('VPS SSH enrollment failed. Check the saved administrator login and retry.');
+    const session = direct ? ['-T', '-o', 'ControlMaster=no', '-o', 'ControlPath=none']
+      : ['-tt', ...(adminSocket ? ['-S', adminSocket, '-o', 'BatchMode=yes'] : [])];
+    const options = direct ? {
+      input: 'set -- ' + [project, publicKey, helper, ciPublicKey ?? ''].map(quote).join(' ') + '\n' + enrollScript,
+      stdio: ['pipe', 'inherit', 'inherit']
+    } : { stdio: 'inherit' };
+    const result = spawnSync('ssh', [...session, ...sshArgs(plan.vps, ssh.port, ssh.user), command], options);
+    if (result.error) throw new Error('Could not run SSH enrollment: ' + result.error.message);
+    if (result.status !== 0) throw new Error('VPS SSH enrollment failed (exit ' + (result.status ?? result.signal) + '). See the SSH output above.');
     if (!probe()) throw new Error('The server did not accept the new deploy key. Check the SSH service and its authorized-key settings.');
   }
   console.log('Connected as ' + user + ' using the saved SSH key.');
