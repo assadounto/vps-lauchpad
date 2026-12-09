@@ -100,22 +100,7 @@ export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }
     return;
   }
 
-  async function sync(server) {
-    const entries = call(server, 'list');
-    if (!entries.length) {
-      console.log('No projects available. Ask the owner to grant access to an environment or publish a project.');
-      return;
-    }
-    const labels = entries.map(({ plan }) =>
-      plan.app + ' · ' + plan.repository + ' · ' + plan.environments.map(env => env.name).join(', '));
-    const selected = await pick('Project to sync', [...labels, 'Back'], labels[0]);
-    if (selected === 'Back') return;
-    const entry = entries[labels.indexOf(selected)];
-    const existing = projects.find(item => sameServer(item.plan, server) && sameProject(item.plan, entry.plan)
-      && item.plan.ssh.team && item.plan.ssh.user === server.ssh.user);
-    cacheEntry(existing ?? { releases: {} }, entry, server);
-    status('ok', "Project synced. Run vps-launchpad deploy or setup.");
-  }
+  const sync = server => syncTeamProject(server, pick, projects);
 
   if (choice === finish) {
     const code = await ask('Approval code from your server owner', '', value => value.startsWith('LPAPPROVE1.'));
@@ -390,8 +375,25 @@ export async function teamMenu({ ask, pick, yes, adminSession, projects, setup }
   }
 }
 
-export async function chooseTeamServer(vps, pick) {
-  const saved = teamServers().filter(server => server.vps === vps);
+export async function syncTeamProject(server, pick, projects) {
+  const entries = call(server, 'list');
+  if (!entries.length) {
+    console.log('No projects available. Ask the owner to grant access to an environment or publish a project.');
+    return;
+  }
+  const labels = entries.map(({ plan }) =>
+    plan.app + ' · ' + plan.repository + ' · ' + plan.environments.map(env => env.name).join(', '));
+  const selected = await pick('Project to sync', [...labels, 'Back'], labels[0]);
+  if (selected === 'Back') return;
+  const entry = entries[labels.indexOf(selected)];
+  const existing = projects.find(item => sameServer(item.plan, server) && sameProject(item.plan, entry.plan)
+    && item.plan.ssh.team && item.plan.ssh.user === server.ssh.user);
+  cacheEntry(existing ?? { releases: {} }, entry, server);
+  status('ok', "Project synced. Run vps-launchpad deploy or setup.");
+}
+
+export async function chooseTeamServer(vps, pick, port) {
+  const saved = teamServers().filter(server => server.vps === vps && (port === undefined || server.ssh.port === port));
   if (!saved.length) return null;
   const labels = saved.map(serverLabel);
   const selected = await pick('Connection for this project', [...labels, 'Use legacy administrator setup'], labels[0]);

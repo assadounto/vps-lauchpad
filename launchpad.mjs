@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
 import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
-  refreshTeamProject, saveTeamEnvironment, teamMenu } from './team-ui.mjs';
+  refreshTeamProject, saveTeamEnvironment, syncTeamProject, teamMenu } from './team-ui.mjs';
 import { defaultMemberName, teamCall, validMember } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
 import { securityMenu } from './security.mjs';
@@ -243,9 +243,18 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
       if (selected === team) return await openTeamMenu(true);
       if (selected === connect) {
         const vps = normalizeHostname(await ask('VPS address', '', value => isIP(value) || isHostname(value)));
-        const user = await ask('VPS administrator', 'root', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
         const sshPort = Number(await ask('SSH port', '22',
           value => /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535));
+        const saved = await chooseTeamServer(vps, pick, sshPort);
+        if (saved) return await syncTeamProject(saved, pick, projects);
+        if (await yes('Use a named Launchpad account for this server', 'y',
+          'Set up or recover your account once with the VPS administrator login. Future operations use your device key.')) {
+          const name = await ask('Your personal Launchpad username', defaultMemberName(), validMember);
+          const admin = await ask('VPS administrator', 'root', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
+          const server = await initializeTeamOwner(vps, { user: name, port: sshPort, team: true }, admin, adminSession);
+          return await syncTeamProject(server, pick, projects);
+        }
+        const user = await ask('VPS administrator', 'root', value => /^[a-z_][a-z0-9_-]{0,31}$/i.test(value));
         await adminSession(vps, { user, port: sshPort }, async (run, socket) => {
           const ssh = { user, port: sshPort };
           const entries = run('list').split('\n').filter(Boolean).map(line => {
