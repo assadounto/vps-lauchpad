@@ -641,18 +641,19 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
       console.log('GitHub Environment: launchpad-' + target);
       console.log('Allowed deployment branch: ' + env.branch);
       console.log('Workflow: .github/workflows/launchpad-' + target + '.yml');
-      console.log('LAUNCHPAD_VPS_HOST=' + vps);
-      console.log('LAUNCHPAD_SSH_PORT=' + ssh.port);
-      console.log('LAUNCHPAD_SSH_USER=launchpad-deploy');
-      console.log('LAUNCHPAD_DEPLOY_TARGET=' + target);
-      console.log('LAUNCHPAD_HEALTH_URL=https://' + env.domain + '/health');
+      const copyValue = (name, value) => console.log('\n' + name + '\n```\n' + value + '\n```');
+      copyValue('LAUNCHPAD_VPS_HOST', vps);
+      copyValue('LAUNCHPAD_SSH_PORT', ssh.port);
+      copyValue('LAUNCHPAD_SSH_USER', 'launchpad-deploy');
+      copyValue('LAUNCHPAD_DEPLOY_TARGET', target);
+      copyValue('LAUNCHPAD_HEALTH_URL', 'https://' + env.domain + '/health');
       const host = Number(ssh.port) === 22 ? vps : '[' + vps + ']:' + ssh.port;
       try {
         const records = ssh.team
           ? verifiedHostKeys(vps, ssh).map(key => host + ' ' + key)
           : spawnSync('ssh-keygen', ['-F', host, '-f', join(homedir(), '.ssh', 'known_hosts')], { encoding: 'utf8' })
             .stdout?.split(/\r?\n/).filter(line => line && !line.startsWith('#'));
-        if (records?.length) console.log('LAUNCHPAD_KNOWN_HOSTS (copy all the lines below):\n' + records.join('\n'));
+        if (records?.length) copyValue('LAUNCHPAD_KNOWN_HOSTS (copy every line in the block)', records.join('\n'));
         else console.log('LAUNCHPAD_KNOWN_HOSTS: Verify the VPS host key with OpenSSH first.');
       } catch (error) {
         console.log('LAUNCHPAD_KNOWN_HOSTS: ' + error.message);
