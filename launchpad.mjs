@@ -232,6 +232,27 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
     if (mode === 'restore') return await restoreMenu({ ask, pick, yes });
 
     let project = { answers: {}, releases: {} };
+    async function publishWithPortCheck() {
+      const plan = project.plan;
+      const features = teamCall(plan.vps, plan.ssh, 'whoami');
+      if (features.suggestPorts) {
+        const suggested = teamCall(plan.vps, plan.ssh, 'suggest-ports', { plan: sharedPlan(plan) });
+        const changes = plan.environments.filter(env => suggested[env.name] !== env.hostPort);
+        if (changes.length) {
+          for (const env of changes) {
+            console.log(env.name + ' VPS port ' + env.hostPort + ' is unavailable. Suggested port: ' + suggested[env.name]);
+          }
+          if (!(await yes('Use the suggested free VPS ports', 'y'))) return false;
+          for (const env of changes) {
+            env.hostPort = suggested[env.name];
+            project.answers[env.name + '.hostPort'] = env.hostPort;
+          }
+          saveProject(project);
+        }
+      }
+      publishNewTeamProject(project);
+      return true;
+    }
     if (mode === 'setup' || (mode !== 'preview' && projects.length)) {
       section('Saved projects');
       const remove = 'Delete a saved project';
@@ -295,7 +316,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         const repo = project.answers.repository ?? project.plan?.repository ?? project.defaults?.repository;
         if (repo) console.log('  Opened saved project: ' + repo);
         if (project.pendingTeamPublish) {
-          publishNewTeamProject(project);
+          if (!(await publishWithPortCheck())) return;
           status('ok', 'Shared project setup resumed and saved on the VPS.');
         } else if (!project.ready && hasCompletedPlan(project)) {
           // Older releases marked a project incomplete when starting a full edit.
@@ -1101,7 +1122,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         project.ready = false;
         project.pendingTeamPublish = true;
         save();
-        publishNewTeamProject(project);
+        if (!(await publishWithPortCheck())) return;
       } else {
         save();
       }

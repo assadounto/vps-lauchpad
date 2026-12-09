@@ -1282,11 +1282,46 @@ def serve(request, actor, fingerprint=None, ci_target=None, release=None, ci_gen
             member = members.get(actor)
             require(member and fingerprint in member["keys"], "SSH key is no longer approved.")
         if operation == "whoami":
-            return {"user": actor, "owner": member["owner"], "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1, "backup": 1, "restore": 1}
+            return {"user": actor, "owner": member["owner"], "suggestPorts": 1, "lifecycle": 1, "scale": 1, "monitor": 1, "security": 1, "alerts": 1, "backup": 1, "restore": 1}
         if operation == "list":
             return visible_plans(member)
         if operation in OWNER_OPS:
             return owner_operation(operation, request, actor, members)
+        if operation == "suggest-ports":
+            require(not ci_target and member["owner"], "Server Owner access is required.")
+            plan = normalize_plan(request.get("plan"))
+            app = plan["app"]
+            reserved = set()
+            for path in PROJECTS.glob("*.json"):
+                if path.stem != app:
+                    for env in load(path)["environments"]:
+                        state = lifecycle_state(path.stem + "-" + env["name"])
+                        if not state or state["state"] != "archived":
+                            reserved.add(env["hostPort"])
+            owners = {}
+            for path in Path("/opt/apps").glob("*/*/.launchpad-owner"):
+                if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                    continue
+                lines = path.read_text().splitlines()
+                if len(lines) > 2 and lines[2].isdigit():
+                    owners.setdefault(int(lines[2]), set()).add((path.parent.parent.name, path.parent.name))
+            listeners = subprocess.check_output(["ss", "-H", "-ltn"], text=True).splitlines()
+            listening = {int(line.split()[3].rsplit(":", 1)[-1]) for line in listeners
+                         if len(line.split()) > 3 and line.split()[3].rsplit(":", 1)[-1].isdigit()}
+            suggested = {}
+            for env in plan["environments"]:
+                current = env["hostPort"]
+                other_ports = {item["hostPort"] for item in plan["environments"] if item is not env}
+                deployed = owners.get(current, set())
+                own_live_port = deployed == {(app, env["name"])}
+                if current not in reserved and (own_live_port or not deployed and current not in listening):
+                    suggested[env["name"]] = current
+                    continue
+                unavailable = reserved | owners.keys() | listening | other_ports | set(suggested.values())
+                available = next((port for port in range(13000, 20000) if port not in unavailable), None)
+                require(available is not None, "No free VPS ports were found between 13000 and 19999.")
+                suggested[env["name"]] = available
+            return suggested
         if operation == "publish":
             require(member["owner"], "Server Owner access is required.")
             plan = normalize_plan(request.get("plan"))
