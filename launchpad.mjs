@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { stdin, stderr, stdout } from 'node:process';
 import { addTeamEnvironment, canTeam, chooseTeamServer, initializeTeamOwner, publishNewTeamProject,
   refreshTeamProject, saveTeamEnvironment, syncTeamProject, teamMenu } from './team-ui.mjs';
-import { defaultMemberName, teamCall, validMember } from './team-ssh.mjs';
+import { defaultMemberName, teamCall, validMember, verifiedHostKeys } from './team-ssh.mjs';
 import { monitorMenu } from './monitor.mjs';
 import { securityMenu } from './security.mjs';
 import { alertsMenu } from './alerts.mjs';
@@ -633,6 +633,33 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
       save();
     }
 
+    const viewWorkflow = 'View workflow environment settings';
+    function showWorkflowEnvironment(env) {
+      const { app, repository, vps, ssh } = project.plan;
+      const target = app + '-' + env.name;
+      console.log('GitHub repository: ' + repository);
+      console.log('GitHub Environment: launchpad-' + target);
+      console.log('Allowed deployment branch: ' + env.branch);
+      console.log('Workflow: .github/workflows/launchpad-' + target + '.yml');
+      console.log('LAUNCHPAD_VPS_HOST=' + vps);
+      console.log('LAUNCHPAD_SSH_PORT=' + ssh.port);
+      console.log('LAUNCHPAD_SSH_USER=launchpad-deploy');
+      console.log('LAUNCHPAD_DEPLOY_TARGET=' + target);
+      console.log('LAUNCHPAD_HEALTH_URL=https://' + env.domain + '/health');
+      const host = Number(ssh.port) === 22 ? vps : '[' + vps + ']:' + ssh.port;
+      try {
+        const records = ssh.team
+          ? verifiedHostKeys(vps, ssh).map(key => host + ' ' + key)
+          : spawnSync('ssh-keygen', ['-F', host, '-f', join(homedir(), '.ssh', 'known_hosts')], { encoding: 'utf8' })
+            .stdout?.split(/\r?\n/).filter(line => line && !line.startsWith('#'));
+        if (records?.length) console.log('LAUNCHPAD_KNOWN_HOSTS (copy all the lines below):\n' + records.join('\n'));
+        else console.log('LAUNCHPAD_KNOWN_HOSTS: Verify the VPS host key with OpenSSH first.');
+      } catch (error) {
+        console.log('LAUNCHPAD_KNOWN_HOSTS: ' + error.message);
+      }
+      console.log('LAUNCHPAD_SSH_KEY: Use Reset workflow credentials to provision a new deployment key.');
+    }
+
     async function configureActions(env, refresh = false, resetKey = false) {
       const plan = project.plan;
       if (!env.actions || (project.shared?.imported && !refresh) || !canTeam(plan, env, 'actions')) return;
@@ -736,9 +763,13 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
           else next.healthPath = path;
         } else if (action === 'GitHub Actions') {
           const reset = 'Reset workflow credentials';
-          const options = ['Install or refresh workflow', reset, 'Back'];
+          const options = ['Install or refresh workflow', reset, viewWorkflow, 'Back'];
           if (canEdit) options.unshift('Change push-to-deploy preference');
           const choice = await pick('GitHub Actions', options, 'Back');
+          if (choice === viewWorkflow) {
+            showWorkflowEnvironment(env);
+            continue;
+          }
           if (choice === 'Back') continue;
           if (choice === 'Install or refresh workflow' || choice === reset) {
             if (!env.actions) {
@@ -867,7 +898,11 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
               if (installed) console.log('  Workflow: ' + installed.path);
               const refresh = 'Install or refresh workflow';
               const reset = 'Reset workflow credentials';
-              const choice = await pick('GitHub Actions', [refresh, reset, 'Change push-to-deploy preference', 'Back'], 'Back');
+              const choice = await pick('GitHub Actions', [refresh, reset, viewWorkflow, 'Change push-to-deploy preference', 'Back'], 'Back');
+              if (choice === viewWorkflow) {
+                showWorkflowEnvironment(env);
+                continue;
+              }
               if (choice === 'Back') continue;
               if (choice === refresh || choice === reset) {
                 if (choice === reset && !(await yes('Replace the deployment SSH key for ' + env.name, 'n'))) continue;
