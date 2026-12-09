@@ -151,7 +151,8 @@ reload_nginx() {
     printf '%s\n' "$output" >&2
     return 1
   fi
-  if grep -F "conflicting server name \"$domain\"" <<< "$output" >/dev/null; then
+  if grep -Fq "conflicting server name \"$domain\"" <<< "$output" ||
+     { [[ -n ${www_alias:-} ]] && grep -Fq "conflicting server name \"$www_alias\"" <<< "$output"; }; then
     echo "Nginx already has a route for $domain. Launchpad won't replace it." >&2
     return 1
   fi
@@ -163,6 +164,27 @@ reload_nginx() {
     echo "Nginx config passed validation, but systemd could not reload it. Trying Nginx's reload command." >&2
     nginx -s reload || { echo "Nginx reload failed. Inspect the nginx service and its error log on the VPS." >&2; return 1; }
   fi
+}
+
+detect_www_alias() {
+  www_alias=''
+  # Restrict automatic aliases to two-label domains with matching DNS.
+  [[ $domain =~ ^[a-z0-9-]+\.[a-z0-9-]+$ ]] || return 0
+  local primary alias
+  primary=$(getent ahosts "$domain" | awk '{ print $1 }' | sort -u) || return 0
+  alias=$(getent ahosts "www.$domain" | awk '{ print $1 }' | sort -u) || return 0
+  if [[ -n $primary && $primary == "$alias" ]]; then
+    www_alias="www.$domain"
+    echo "Managing $www_alias as a redirect to $domain."
+  else
+    echo "To enable the www redirect, point www.$domain to $domain with a DNS CNAME."
+  fi
+}
+
+nginx_www_cert_ready() {
+  [[ -n "${www_alias:-}" && -s $nginx_cert/fullchain.pem ]] &&
+    openssl x509 -in "$nginx_cert/fullchain.pem" -noout -checkhost "$www_alias" 2>/dev/null |
+      grep -Fq 'does match certificate'
 }
 
 write_nginx_site() {
@@ -177,7 +199,7 @@ write_nginx_site() {
     elif [[ $mode == https && ${#route_upstreams[@]} == 1 ]]; then
       destination=${route_upstreams[0]}
     fi
-    printf 'server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n' "$domain"
+    printf 'server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n' "$domain${www_alias:+ $www_alias}"
     cat <<NGINX
     location ^~ /.well-known/acme-challenge/ {
         root $nginx_webroot;
@@ -207,6 +229,18 @@ server {
     }
 }
 NGINX
+      if nginx_www_cert_ready; then
+        cat <<NGINX
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name $www_alias;
+    ssl_certificate $nginx_cert/fullchain.pem;
+    ssl_certificate_key $nginx_cert/privkey.pem;
+    return 301 https://$domain\$request_uri;
+}
+NGINX
+      fi
     fi
   } > "$work/nginx-site" || return 1
   install -m 0644 "$work/nginx-site" "$site.next" &&
@@ -216,11 +250,16 @@ NGINX
 
 finish_nginx_site() {
   install -d -m 0755 "$nginx_webroot"
-  if [[ ! -s $nginx_cert/fullchain.pem || ! -s $nginx_cert/privkey.pem ]]; then
+  local -a names=(-d "$domain") contact=()
+  [[ -z $www_alias ]] || names+=(-d "$www_alias")
+  [[ -z $tls_email ]] || contact=(--email "$tls_email")
+  local mode=https
+  [[ -s $nginx_cert/fullchain.pem && -s $nginx_cert/privkey.pem ]] || mode=challenge
+  if [[ $mode == challenge ]] || { [[ -n $www_alias ]] && ! nginx_www_cert_ready; }; then
     command -v certbot >/dev/null || apt_install certbot || return 1
-    write_nginx_site challenge || return 1
-    certbot certonly --webroot --webroot-path "$nginx_webroot" --cert-name "$domain" -d "$domain" \
-      --non-interactive --agree-tos --email "$tls_email" </dev/null || return 1
+    write_nginx_site "$mode" || return 1
+    certbot certonly --webroot --webroot-path "$nginx_webroot" --cert-name "$domain" "${names[@]}" \
+      --expand --non-interactive --agree-tos "${contact[@]}" </dev/null || return 1
   fi
   write_nginx_site https || return 1
   if command -v certbot >/dev/null && [[ -d /etc/letsencrypt/renewal-hooks ]]; then
@@ -234,6 +273,7 @@ finish_nginx_site() {
 }
 
 prepare_proxy() {
+  detect_www_alias
   proxy_kind=caddy;
   caddy_container=''
   proxy_network=''

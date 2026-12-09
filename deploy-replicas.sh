@@ -37,6 +37,9 @@ route_replicas() {
         printf ' {\n    lb_policy round_robin\n    health_uri %s\n  }' "$health_path"
       fi
       printf '\n}\n'
+      if [[ -n ${www_alias:-} ]]; then
+        printf '\n%s {\n  redir https://%s{uri} permanent\n}\n' "$www_alias" "$domain"
+      fi
     } > "$work/site" || return 1
     install -m 0644 "$work/site" "$site.next" &&
       mv -fT -- "$site.next" "$site" &&
