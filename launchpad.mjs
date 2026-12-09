@@ -626,7 +626,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
 
     async function configureActions(env, refresh = false, resetKey = false) {
       const plan = project.plan;
-      if (!env.actions || project.shared?.imported || !canTeam(plan, env, 'actions')) return;
+      if (!env.actions || (project.shared?.imported && !refresh) || !canTeam(plan, env, 'actions')) return;
       const signature = actionsSignature(plan, env);
       const existing = project.actions?.[env.name];
       if (!refresh && existing?.signature === signature) return;
@@ -854,14 +854,22 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
               status('ok', "Branch saved. Run deploy to release the new branch.");
             }
           } else if (action === 1) {
-            if (installed) {
-              console.log('  Workflow: ' + installed.path);
-              if (await yes('Update this workflow to use GitHub environment secrets', 'n',
-                'This saves the VPS connection details as secrets and updates the generated workflow. The commit may trigger a deploy.')) {
+            if (installed || env.actions) {
+              if (installed) console.log('  Workflow: ' + installed.path);
+              const refresh = 'Install or refresh workflow';
+              const reset = 'Reset workflow credentials';
+              const choice = await pick('GitHub Actions', [refresh, reset, 'Change push-to-deploy preference', 'Back'], 'Back');
+              if (choice === 'Back') continue;
+              if (choice === refresh || choice === reset) {
+                if (choice === reset && !(await yes('Replace the deployment SSH key for ' + env.name, 'n'))) continue;
                 connectGitHub();
-                await configureActions(env, true);
+                await configureActions(env, true, choice === reset);
+                continue;
               }
-              continue;
+              if (installed) {
+                console.log('Disable the installed workflow in GitHub Actions settings.');
+                continue;
+              }
             }
             const enabled = await yes('Enable GitHub Actions', env.actions ? 'y' : 'n',
               'Launchpad can install the workflow once this environment is live.');
