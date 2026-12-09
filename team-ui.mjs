@@ -383,18 +383,25 @@ export async function syncTeamProject(server, pick, projects) {
   }
   const labels = entries.map(({ plan }) =>
     plan.app + ' · ' + plan.repository + ' · ' + plan.environments.map(env => env.name).join(', '));
-  const selected = await pick('Project to sync', [...labels, 'Back'], labels[0]);
+  const all = 'Sync all available projects';
+  const selected = await pick('Project to sync', [...(entries.length > 1 ? [all] : []), ...labels, 'Back'],
+    entries.length > 1 ? all : labels[0]);
   if (selected === 'Back') return;
-  const entry = entries[labels.indexOf(selected)];
-  const existing = projects.find(item => sameServer(item.plan, server) && sameProject(item.plan, entry.plan)
-    && item.plan.ssh.team && item.plan.ssh.user === server.ssh.user);
-  cacheEntry(existing ?? { releases: {} }, entry, server);
-  status('ok', "Project synced. Run vps-launchpad deploy or setup.");
+  const chosen = selected === all ? entries : [entries[labels.indexOf(selected)]];
+  for (const entry of chosen) {
+    const matching = projects.filter(item => sameServer(item.plan, server) && sameProject(item.plan, entry.plan));
+    const named = matching.find(item => item.plan.ssh.team && item.plan.ssh.user === server.ssh.user);
+    const legacy = entry.plan.environments.every(env => entry.permissions?.[env.name]?.role === 'owner')
+      ? matching.find(item => !item.plan.ssh.team) : undefined;
+    cacheEntry(named ?? legacy ?? { releases: {} }, entry, server);
+  }
+  status('ok', 'Synced ' + chosen.length + ' project(s) as ' + server.ssh.user + '. Run vps-launchpad deploy or setup.');
 }
 
 export async function chooseTeamServer(vps, pick, port) {
   const saved = teamServers().filter(server => server.vps === vps && (port === undefined || server.ssh.port === port));
   if (!saved.length) return null;
+  if (port !== undefined && saved.length === 1) return saved[0];
   const labels = saved.map(serverLabel);
   const selected = await pick('Connection for this project', [...labels, 'Use legacy administrator setup'], labels[0]);
   return saved[labels.indexOf(selected)] ?? null;
