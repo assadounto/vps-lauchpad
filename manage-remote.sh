@@ -274,9 +274,19 @@ umask 077
 if [[ $operation == env-source ]]; then
   source_tmp=$(mktemp "$directory/.env-source.XXXXXX")
   index_tmp=$(mktemp "$directory/.env-index.XXXXXX")
-  trap 'rm -f -- "$source_tmp" "$index_tmp"' EXIT
+  incoming=$(mktemp "$directory/.env-assignments.XXXXXX")
+  trap 'rm -f -- "$source_tmp" "$index_tmp" "$incoming"' EXIT
   IFS= read -r encoded
-  printf '%s' "$encoded" | base64 -d > "$source_tmp"
+  append=0
+  if [[ $encoded == append:* ]]; then
+    append=1
+    encoded=${encoded#append:}
+    if [[ -s $file ]]; then
+      cat -- "$file" > "$source_tmp"
+      printf '\n' >> "$source_tmp"
+    fi
+  fi
+  printf '%s' "$encoded" | base64 -d >> "$source_tmp"
   [[ $(wc -c < "$source_tmp") -le 262144 ]] || exit 1
   checksum=$(sha256sum < "$source_tmp")
   printf '%s\n' "${checksum%% *}" > "$index_tmp"
@@ -288,11 +298,16 @@ if [[ $operation == env-source ]]; then
       "$name:"*) printf '%s' "${record#*:}" | base64 -d >/dev/null || exit 1 ;;
       *) exit 1 ;;
     esac
-    printf '%s\n' "$record" >> "$index_tmp"
+    printf '%s\n' "$record" >> "$incoming"
   done
+  if (( append )); then
+    [[ -s $incoming ]] || exit 1
+    env_records "$file" | awk -F '[:=]' 'NR == FNR { keys[$1]=1; next } !($1 in keys)' "$incoming" - >> "$index_tmp"
+  fi
+  cat "$incoming" >> "$index_tmp"
   mv -fT -- "$index_tmp" "$(env_index "$file")"
   mv -fT -- "$source_tmp" "$file"
-  printf 'Replaced %s. Run vps-launchpad deploy to apply the changes.\n' "$file"
+  printf 'Saved %s. Run vps-launchpad deploy to apply the changes.\n' "$file"
   exit 0
 fi
 if [[ -e $(env_index "$file") ]]; then

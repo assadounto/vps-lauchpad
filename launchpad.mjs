@@ -523,7 +523,8 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
 
       for (;;) {
         section(buildScope ? 'Build variables' : 'App environment variables', envPath);
-        const action = await pick('Action', ['Paste and replace ' + fileName, 'Replace from a local .env file', 'View full ' + fileName, 'Done'], 'Done');
+        const appendOption = 'Append or update variables';
+        const action = await pick('Action', [appendOption, 'Paste and replace ' + fileName, 'Replace from a local .env file', 'View full ' + fileName, 'Done'], 'Done');
         if (action === 'Done') return;
         if (action === 'View full ' + fileName) {
           if (!(await yes('Show all saved values in this terminal', 'n',
@@ -543,7 +544,7 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         let original;
         let variables;
         try {
-          if (action === 'Paste and replace ' + fileName) {
+          if (action === appendOption || action === 'Paste and replace ' + fileName) {
             const contents = await pasteEnv();
             if (contents === null) return;
             original = Buffer.from(contents, 'utf8');
@@ -566,9 +567,15 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         const records = variables.filter(([name]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
           && !['PORT', 'NODE_ENV'].includes(name)).map(([name, value]) =>
             /[\r\n]/.test(value) ? name + ':' + Buffer.from(value, 'utf8').toString('base64') : name + '=' + value);
-        if (!(await yes('Replace ' + fileName + ' for ' + env.name, 'n',
-          'The pasted or imported contents replace the saved file in full.'))) continue;
-        const payload = [original.toString('base64'), ...records].join('\n') + '\n';
+        const append = action === appendOption;
+        if (append && !records.length) {
+          console.log('  Enter at least one app variable as NAME=value.');
+          continue;
+        }
+        if (!(await yes((append ? 'Add or update variables in ' : 'Replace ') + fileName + ' for ' + env.name, 'n',
+          append ? 'Existing variable names get the new values. Other settings are kept.'
+            : 'The pasted or imported contents replace the saved file in full.'))) continue;
+        const payload = [(append ? 'append:' : '') + original.toString('base64'), ...records].join('\n') + '\n';
         console.log(manage(plan, env, operationName('source'), payload, args));
 
       }
