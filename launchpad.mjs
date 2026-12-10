@@ -101,9 +101,9 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
     }
   }
 
-  async function pasteEnv() {
-    console.log('  Paste your .env, then type :done on its own line and press Enter. Input is hidden.');
-    hideInput = true;
+  async function pasteEnv(visible = false) {
+    console.log('  Paste your .env, then type :done on its own line and press Enter. Input is ' + (visible ? 'visible.' : 'hidden.'));
+    hideInput = !visible;
     try {
       return await new Promise(resolve => {
         const lines = [];
@@ -545,7 +545,9 @@ async function wizard(mode, showFiles, securityOnly, alertsTask, backupTask) {
         let variables;
         try {
           if (action === appendOption || action === 'Paste and replace ' + fileName) {
-            const contents = await pasteEnv();
+            const visible = action === appendOption && await yes('Show input as you type or paste', 'n',
+              'Values will be visible in terminal scrollback.');
+            const contents = await pasteEnv(visible);
             if (contents === null) return;
             original = Buffer.from(contents, 'utf8');
           } else {
